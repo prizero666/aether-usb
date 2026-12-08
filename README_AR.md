@@ -13,6 +13,9 @@
 > ملف الـ SHA256 موجود جنبه:
 > **https://github.com/prizero666/aether-usb/releases/latest/download/Aether-Diagnostics.iso.sha256**
 >
+> آخر إصدار حالي: `v0.1.5` — SHA256:
+> `db8ecf25e439cee0ad9499ca2770049291bfd4d0d7fdd08e77a02d51035b0c83`
+>
 > الريبو: **https://github.com/prizero666/aether-usb**
 > الريبو حالياً Public عشان التحميل المباشر يشتغل؛ تقدر تخليه Private بعد ما تحمّل الـ ISO.
 
