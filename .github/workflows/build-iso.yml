@@ -1,0 +1,73 @@
+name: Build Aether live ISO
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "iso/**"
+      - "app/**"
+      - ".github/workflows/build-iso.yml"
+  tags:
+    - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install live-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            live-build debootstrap squashfs-tools xorriso \
+            isolinux syslinux syslinux-common syslinux-efi \
+            grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed \
+            shim-signed mtools dosfstools
+
+      - name: Normalise line endings
+        run: |
+          find . -type f \( -name '*.sh' -o -name '*.list.chroot' \
+            -o -name '*.conf' -o -name '*.hook.chroot' -o -name '*.cfg' \) \
+            -exec sed -i 's/\r$//' {} +
+          chmod +x iso/build.sh
+          chmod +x iso/config/hooks/live/*.hook.chroot || true
+          chmod +x iso/config/includes.chroot/usr/local/sbin/* || true
+
+      - name: Build ISO
+        working-directory: iso
+        run: sudo -E ./build.sh
+
+      - name: Show result
+        run: |
+          ls -lh iso/Aether-Diagnostics.iso
+          cat iso/Aether-Diagnostics.iso.sha256
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aether-Diagnostics-ISO
+          path: |
+            iso/Aether-Diagnostics.iso
+            iso/Aether-Diagnostics.iso.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish release asset
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: Aether Diagnostics v0.1.${{ github.run_number }}
+          files: |
+            iso/Aether-Diagnostics.iso
+            iso/Aether-Diagnostics.iso.sha256
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

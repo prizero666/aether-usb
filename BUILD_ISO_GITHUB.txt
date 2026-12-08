@@ -1,0 +1,9 @@
+The easiest way to build the ISO without Linux:
+
+1. Create a GitHub repository (private is fine).
+2. Upload the whole AetherUSB folder.
+3. Open Actions -> "Build Aether live ISO" -> Run workflow.
+4. Wait 20-40 minutes.
+5. Download the "Aether-Diagnostics-ISO" artifact and unzip it.
+
+Then put Aether-Diagnostics.iso in AetherUSB\dist\ and run usb\make_usb.cmd

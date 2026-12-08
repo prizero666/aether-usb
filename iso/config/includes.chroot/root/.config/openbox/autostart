@@ -1,0 +1,10 @@
+#!/bin/sh
+# Openbox autostart: run the intake app fullscreen.
+xset s off
+xset -dpms
+xset s noblank
+xset -b
+
+# A tiny delay lets the panel and input devices settle.
+sleep 1
+exec python3 /opt/aether/aether_diag.py >>/tmp/aether-ui.log 2>&1

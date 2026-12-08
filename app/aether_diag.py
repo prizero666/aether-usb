@@ -1,0 +1,2016 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AETHER DIAGNOSTICS 2.0  -  PRIZERO laptop intake station
+========================================================
+
+A dependency-light, bootable-Linux friendly hardware intake app.
+
+What it does
+------------
+1. Reads the real hardware (DMI, CPU, RAM, NVMe/SATA SMART, EDID panel,
+   battery, TPM, Secure Boot, Windows OEM key, radios, camera, USB).
+2. Runs guided interactive tests (screen, keyboard, touchpad, audio, camera,
+   Wi-Fi, Bluetooth, USB, battery/charger).
+3. Produces a JSON + HTML report and a QR code that a phone / intake system
+   can scan to pre-fill a product or repair ticket.
+4. Optionally POSTs the report to an HTTP endpoint (your store system).
+5. Can be run headless with --scan or --demo for testing.
+
+Run on the live USB:
+    python3 /opt/aether/aether_diag.py
+
+Useful flags:
+    --scan          print hardware JSON and exit
+    --demo          generate a sample report + QR (no hardware needed)
+    --no-gui        with --demo / --scan
+    --config PATH   use a specific aether_config.json
+    --reset         ignore the saved "already completed" state (always on)
+
+The app is intentionally written for Python 3.9+ and Tk 8.6, with no
+third-party Python packages.  It is designed to run as root on the live USB.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import wave
+import zlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import tkinter as tk
+from tkinter import ttk, font
+
+try:
+    import aether_hw as hw
+except Exception:  # allows running from a different cwd
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import aether_hw as hw  # type: ignore
+
+try:
+    import aether_qr as aqr
+except Exception:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import aether_qr as aqr  # type: ignore
+
+APP_NAME = "AETHER DIAGNOSTICS"
+APP_VERSION = "2.0"
+STORE_NAME = "PRIZERO ELECTRONICS"
+BRAND = "#F97316"
+BG = "#0B1220"
+BG2 = "#111C2E"
+BG3 = "#1B2A44"
+TEXT = "#E5E7EB"
+MUTED = "#94A3B8"
+GREEN = "#22C55E"
+RED = "#EF4444"
+YELLOW = "#F59E0B"
+BLUE = "#38BDF8"
+FONT = "DejaVu Sans"
+
+STEP_ORDER = [
+    ("LCD", "LCD / Screen", True),
+    ("Keyboard", "Keyboard", True),
+    ("Touchpad", "Touchpad", True),
+    ("Speakers/Mic", "Speakers & Microphone", False),
+    ("Webcam", "Webcam", False),
+    ("Wi-Fi", "Wi-Fi", False),
+    ("Bluetooth", "Bluetooth", False),
+    ("USB", "USB ports", False),
+    ("Battery", "Battery & Charger", True),
+]
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "store_name": STORE_NAME,
+    "technician": "",
+    "api_url": "",
+    "api_token": "",
+    "qr_base_url": "",
+    "upload_enabled": False,
+    "auto_start": True,
+    "fullscreen": True,
+    "currency": "EGP",
+    "min_battery_health": 70,
+    "require_webcam": False,
+    "require_bluetooth": False,
+    "include_windows_key": True,
+    "qr_ecc": "M",
+    "max_qr_version": 24,
+    "data_dir": "",
+    "report_lang": "both",
+    "windows_label": "Windows 11",
+    "reboot_command": "systemctl reboot",
+    "notes": "",
+}
+
+
+# ---------------------------------------------------------------------------
+# generic helpers
+# ---------------------------------------------------------------------------
+
+def is_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def is_root() -> bool:
+    try:
+        return os.geteuid() == 0
+    except Exception:
+        return False
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def safe_name(s: str, fallback: str = "UNKNOWN") -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", (s or "").strip())
+    return s.strip("_") or fallback
+
+
+def fmt_size(n: Optional[int]) -> str:
+    return hw.human_bytes(n)
+
+
+def run_cmd(args: Any, timeout: float = 10.0) -> str:
+    return hw.run(args, timeout=timeout)
+
+
+def which(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+# ---------------------------------------------------------------------------
+# config + data directory
+# ---------------------------------------------------------------------------
+
+def script_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def load_config(explicit: Optional[str] = None) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    candidates: List[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env = os.environ.get("AETHER_CONFIG")
+    if env:
+        candidates.append(Path(env))
+    candidates += [
+        Path("/mnt/aether-data/aether_config.json"),
+        Path("/run/aether/aether_config.json"),
+        Path("/opt/aether/aether_config.json"),
+        script_dir() / "aether_config.json",
+        Path.home() / "aether_config.json",
+    ]
+    seen = set()
+    for p in candidates:
+        try:
+            key = str(p.resolve())
+        except Exception:
+            key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        if p.is_file():
+            try:
+                # utf-8-sig tolerates a BOM added by Windows Notepad.
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    cfg.update(data)
+                    cfg["_config_path"] = str(p)
+                    break
+            except Exception:
+                pass
+    return cfg
+
+
+def _writable_dir(p: Path) -> bool:
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        test = p / ".aether_write_test"
+        test.write_text("ok", encoding="utf-8")
+        test.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def find_data_dir(cfg: Dict[str, Any]) -> Path:
+    """Find a persistent, writable place for reports (prefer the USB)."""
+    candidates: List[Path] = []
+    if cfg.get("data_dir"):
+        candidates.append(Path(str(cfg["data_dir"])))
+    try:
+        run_file = Path("/run/aether/data_dir")
+        if run_file.is_file():
+            p = Path(run_file.read_text().strip())
+            if p:
+                candidates.append(p)
+    except Exception:
+        pass
+    # Only treat these as persistent if they are actual mount points.  The
+    # live system creates /mnt/aether-data as a plain directory even when no
+    # USB data partition was found; writing there would lose reports on reboot.
+    for p in (Path("/mnt/aether-data"), Path("/media/aether"), Path("/run/media/aether")):
+        try:
+            if os.path.ismount(p):
+                candidates.append(p)
+        except Exception:
+            pass
+    # Ventoy / labels
+    for label in ("Ventoy", "AETHER-DATA", "AETHER", "PZ-DATA"):
+        for base in (Path("/mnt") / label, Path("/media") / label):
+            try:
+                if os.path.ismount(base):
+                    candidates.append(base)
+            except Exception:
+                pass
+    # Common auto-mount roots, one or two levels deep.
+    for root in (Path("/media"), Path("/run/media")):
+        if root.is_dir():
+            try:
+                for child in sorted(root.iterdir()):
+                    if child.is_dir():
+                        candidates.append(child)
+                        try:
+                            for sub in sorted(child.iterdir()):
+                                if sub.is_dir():
+                                    candidates.append(sub)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    for base in candidates:
+        report_dir = base / "Aether_Reports" if base.name != "Aether_Reports" else base
+        if _writable_dir(report_dir):
+            return report_dir
+
+    fallback = Path.home() / "Aether_Reports"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+# ---------------------------------------------------------------------------
+# report / QR / upload
+# ---------------------------------------------------------------------------
+
+def grade_from_score(score: int) -> str:
+    return "A" if score >= 90 else "B" if score >= 78 else "C" if score >= 65 else "D" if score >= 50 else "F"
+
+
+def condition_from_grade(grade: str) -> str:
+    return {"A": "used", "B": "used", "C": "used", "D": "for_parts", "F": "for_parts"}.get(grade, "used")
+
+
+def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, List[str]]:
+    score = 100
+    notes: List[str] = []
+    required = {k for k, _, req in STEP_ORDER if req}
+
+    for name, res in results.items():
+        if res == "Failed":
+            if name in required:
+                score -= 20
+                notes.append(f"{name} failed")
+            else:
+                score -= 6
+                notes.append(f"{name} failed")
+        elif res in ("Skipped", "Error"):
+            score -= 2 if name not in required else 4
+            notes.append(f"{name} {res.lower()}")
+
+    bat = specs.get("battery", {}) or {}
+    health = bat.get("health_percent")
+    if health is not None:
+        if health < 50:
+            score -= 25
+            notes.append(f"Battery health {health}%")
+        elif health < 60:
+            score -= 18
+            notes.append(f"Battery health {health}%")
+        elif health < 70:
+            score -= 10
+            notes.append(f"Battery health {health}%")
+        elif health < 80:
+            score -= 4
+            notes.append(f"Battery health {health}%")
+
+    storage = specs.get("storage", {}) or {}
+    if storage.get("health") == "Failed":
+        score -= 30
+        notes.append("SMART health failed")
+    elif storage.get("health") == "Warning":
+        score -= 8
+        notes.append("SMART warning")
+
+    score = max(0, min(100, score))
+    return score, notes
+
+
+def verdict_from(score: int, results: Dict[str, str]) -> str:
+    critical_fail = any(results.get(k) == "Failed" for k in ("LCD", "Keyboard", "Storage"))
+    if critical_fail or score < 45:
+        return "PARTS / REPAIR"
+    if score < 68:
+        return "NEEDS REPAIR"
+    if any(results.get(k) == "Failed" for k in ("Touchpad", "Battery")):
+        return "NEEDS REPAIR"
+    return "READY FOR SALE"
+
+
+def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, Any],
+                notes: str = "", report_id: Optional[str] = None) -> Dict[str, Any]:
+    serial = str(specs.get("device", {}).get("serial") or "UNKNOWN")
+    rid = report_id or f"AETH-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{safe_name(serial[-6:])}"
+    score, reasons = compute_score(specs, results)
+    grade = grade_from_score(score)
+    verdict = verdict_from(score, results)
+    if (specs.get("storage", {}) or {}).get("health") == "Failed" and verdict == "READY FOR SALE":
+        verdict = "NEEDS REPAIR"
+    report = {
+        "schema": "aether.intake.v1",
+        "app": {"name": APP_NAME, "version": APP_VERSION},
+        "id": rid,
+        "created_at": now_iso(),
+        "store": cfg.get("store_name", STORE_NAME),
+        "technician": cfg.get("technician", ""),
+        "notes": notes or cfg.get("notes", ""),
+        "device": specs.get("device", {}),
+        "specs": {
+            "cpu": specs.get("cpu", {}),
+            "ram": specs.get("ram", {}),
+            "storage": specs.get("storage", {}),
+            "gpu": specs.get("gpu", {}),
+            "screen": specs.get("screen", {}),
+            "battery": specs.get("battery", {}),
+            "security": specs.get("security", {}),
+            "inputs": specs.get("inputs", {}),
+            "radios": specs.get("radios", {}),
+            "audio": specs.get("audio", {}),
+            "usb": specs.get("usb", []),
+        },
+        "tests": results,
+        "score": score,
+        "grade": grade,
+        "verdict": verdict,
+        "reasons": reasons,
+        "title": specs.get("title", ""),
+        # Ready-to-use fields for a PRIZERO-style product draft / repair ticket.
+        "prizero": {
+            "title": specs.get("title", ""),
+            "brand": specs.get("device", {}).get("brand", ""),
+            "serial": serial,
+            "cpu": specs.get("cpu", {}).get("model", ""),
+            "ram": specs.get("ram", {}).get("summary", ""),
+            "storage": specs.get("storage", {}).get("summary", ""),
+            "gpu": specs.get("gpu", {}).get("summary", ""),
+            "screen": specs.get("screen", {}).get("summary", ""),
+            "battery": specs.get("battery", {}).get("summary", ""),
+            "condition": condition_from_grade(grade),
+            "grade": grade,
+            "score": score,
+            "verdict": verdict,
+        },
+    }
+    if not cfg.get("include_windows_key", True):
+        report["specs"]["security"]["windows_oem_key"] = ""
+    return report
+
+
+def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
+    d = report.get("device", {})
+    s = report.get("specs", {})
+    payload = {
+        "v": 1,
+        "id": report.get("id"),
+        "sn": d.get("serial"),
+        "brand": d.get("brand"),
+        "model": d.get("model"),
+        "cpu": s.get("cpu", {}).get("model"),
+        "gen": s.get("cpu", {}).get("generation"),
+        "ram": s.get("ram", {}).get("summary"),
+        "ssd": s.get("storage", {}).get("summary"),
+        "gpu": s.get("gpu", {}).get("summary"),
+        "screen": s.get("screen", {}).get("summary"),
+        "bat": s.get("battery", {}).get("health_percent"),
+        "grade": report.get("grade"),
+        "score": report.get("score"),
+        "verdict": report.get("verdict"),
+    }
+    js = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    base = str(cfg.get("qr_base_url") or "").strip()
+    if base:
+        blob = base64.urlsafe_b64encode(zlib.compress(js.encode("utf-8"), 9)).decode("ascii").rstrip("=")
+        sep = "&" if "?" in base else "?"
+        return f"{base}{sep}d={blob}"
+    return js
+
+
+def make_qr_png(report: Dict[str, Any], cfg: Dict[str, Any], path: Path) -> Tuple[Path, str, int]:
+    payload = compact_qr_payload(report, cfg)
+    ecc = str(cfg.get("qr_ecc", "M")).upper()
+    matrix, version = aqr.make_qr(payload, ecc=ecc)
+    maxv = int(cfg.get("max_qr_version", 24) or 24)
+    if version > maxv:
+        # Keep the code easy to scan on a phone: drop everything except the
+        # identity + grading fields.
+        d = report.get("device", {}) or {}
+        payload = json.dumps({
+            "v": 1, "id": report.get("id"), "sn": d.get("serial"),
+            "grade": report.get("grade"), "score": report.get("score"),
+            "verdict": report.get("verdict"),
+        }, separators=(",", ":"), ensure_ascii=False)
+        matrix, version = aqr.make_qr(payload, ecc=ecc)
+    # Fit the QR on the summary screen and keep it printable: 420-480 px.
+    n = len(matrix)
+    scale = max(3, min(10, 460 // (n + 8)))
+    aqr.save_png(str(path), matrix, scale=scale, border=4)
+    return path, payload, version
+
+
+def html_escape(x: Any) -> str:
+    return (str(x) .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def write_reports(report: Dict[str, Any], report_dir: Path, cfg: Dict[str, Any],
+                  snapshot: Optional[Path] = None) -> Dict[str, Path]:
+    report_dir.mkdir(parents=True, exist_ok=True)
+    rid = safe_name(report.get("id", "report"))
+    json_path = report_dir / f"{rid}.json"
+    html_path = report_dir / f"{rid}.html"
+    qr_path = report_dir / f"{rid}_qr.png"
+
+    qr_file, payload, qr_version = make_qr_png(report, cfg, qr_path)
+    report["qr"] = {"payload": payload, "version": qr_version, "file": str(qr_file)}
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    qr_b64 = base64.b64encode(qr_file.read_bytes()).decode("ascii")
+    snap_b64 = ""
+    if snapshot and snapshot.is_file():
+        try:
+            snap_b64 = base64.b64encode(snapshot.read_bytes()).decode("ascii")
+        except Exception:
+            snap_b64 = ""
+
+    s = report.get("specs", {})
+    d = report.get("device", {})
+    tests = report.get("tests", {})
+    verdict = report.get("verdict", "")
+    vcolor = GREEN if verdict == "READY FOR SALE" else (YELLOW if "REPAIR" in verdict else RED)
+    score = report.get("score", 0)
+
+    def row(label_ar: str, label_en: str, value: Any) -> str:
+        if value in (None, "", "N/A", [], {}):
+            value = "—"
+        return (f"<tr><td class='k'><span class='ar'>{html_escape(label_ar)}</span>"
+                f"<span class='en'>{html_escape(label_en)}</span></td>"
+                f"<td class='v'>{html_escape(value)}</td></tr>")
+
+    def tnum(x: Any, unit: str = "") -> str:
+        return "—" if x is None else f"{x}{unit}"
+
+    tests_html = []
+    for k, v in tests.items():
+        color = GREEN if v == "Passed" else (YELLOW if v == "Skipped" else RED)
+        tests_html.append(
+            f"<div class='test'><span>{html_escape(k)}</span>"
+            f"<b style='color:{color}'>{html_escape(v)}</b></div>"
+        )
+
+    bat = s.get("battery", {}) or {}
+    disks = (s.get("storage", {}) or {}).get("disks", []) or []
+    disk_html = ""
+    for disk in disks:
+        sm = disk.get("smart", {}) or {}
+        disk_html += (
+            "<div class='disk'>"
+            f"<b>{html_escape(disk.get('device'))}</b> · {html_escape(disk.get('size'))} "
+            f"{html_escape(disk.get('kind'))} · {html_escape(disk.get('model') or '')}<br>"
+            f"SMART: <b>{html_escape(disk.get('health'))}</b> · "
+            f"Hours: {tnum(sm.get('power_on_hours'))} · Cycles: {tnum(sm.get('power_cycles'))} · "
+            f"Temp: {tnum(sm.get('temperature_c'), '°C')} · Used: {tnum(sm.get('percentage_used'), '%')}"
+            "</div>"
+        )
+    if not disk_html:
+        disk_html = "<div class='disk'>No internal disk detected.</div>"
+
+    security = s.get("security", {}) or {}
+    tpm = security.get("tpm", {}) or {}
+    key = security.get("windows_oem_key") or "—"
+
+    html = f"""<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html_escape(report.get('id'))} · {html_escape(d.get('brand'))} {html_escape(d.get('model'))}</title>
+<style>
+:root {{ color-scheme: dark; }}
+* {{ box-sizing: border-box; }}
+body {{ margin:0; padding:24px; background:{BG}; color:{TEXT};
+       font-family: "Segoe UI", Tahoma, Arial, sans-serif; }}
+.wrap {{ max-width: 1050px; margin: 0 auto; }}
+.head {{ display:flex; justify-content:space-between; align-items:flex-start; gap:20px;
+         border-bottom:3px solid {BRAND}; padding-bottom:16px; margin-bottom:20px; }}
+h1 {{ margin:0; font-size:26px; color:{BRAND}; letter-spacing:1px; }}
+h2 {{ margin:22px 0 8px; font-size:17px; color:{BRAND}; }}
+.sub {{ color:{MUTED}; font-size:13px; margin-top:4px; }}
+.badge {{ padding:10px 16px; border-radius:10px; font-weight:800; color:#08111f;
+          background:{vcolor}; white-space:nowrap; }}
+.score {{ font-size:34px; font-weight:900; color:{vcolor}; }}
+.grid {{ display:grid; grid-template-columns: 1fr 300px; gap:18px; }}
+.card {{ background:{BG2}; border:1px solid {BG3}; border-radius:12px; padding:16px; margin:12px 0; }}
+table {{ width:100%; border-collapse:collapse; }}
+td {{ padding:7px 8px; border-bottom:1px solid {BG3}; vertical-align:top; }}
+td.k {{ width:44%; color:{MUTED}; }}
+td.v {{ font-weight:600; direction:ltr; text-align:left; }}
+.ar {{ display:block; }}
+.en {{ display:block; font-size:11px; color:{MUTED}; direction:ltr; text-align:right; }}
+.test {{ display:flex; justify-content:space-between; padding:8px 4px; border-bottom:1px solid {BG3}; }}
+.disk {{ background:{BG3}; border-radius:8px; padding:10px; margin:8px 0; font-size:13px; line-height:1.6; }}
+.qr {{ text-align:center; }}
+.qr img {{ width:260px; height:260px; image-rendering:pixelated; background:white; padding:8px; border-radius:8px; }}
+.snap {{ width:100%; border-radius:8px; margin-top:10px; }}
+.foot {{ margin-top:24px; color:{MUTED}; font-size:12px; text-align:center; }}
+.kv {{ font-size:13px; color:{MUTED}; }}
+@media print {{ body {{ background:#fff; color:#111; }} .card {{ background:#fff; border-color:#ddd; }}
+  .disk {{ background:#f3f4f6; }} .head {{ border-color:#F97316; }} }}
+</style></head><body><div class="wrap">
+<div class="head">
+  <div>
+    <h1>AETHER · PRIZERO INTAKE</h1>
+    <div class="sub">{html_escape(report.get('id'))} · {html_escape(report.get('created_at'))}</div>
+    <div class="sub">{html_escape(d.get('brand'))} {html_escape(d.get('model'))} · SN {html_escape(d.get('serial'))}</div>
+    <div class="sub">Technician: {html_escape(report.get('technician') or '—')}</div>
+  </div>
+  <div style="text-align:center">
+    <div class="score">{score}<span style="font-size:15px">/100</span></div>
+    <div class="badge">{html_escape(verdict)}</div>
+    <div class="sub">Grade {html_escape(report.get('grade'))}</div>
+  </div>
+</div>
+
+<div class="grid">
+<div>
+  <div class="card"><h2>المواصفات / Specifications</h2><table>
+  {row('الماركة','Brand',d.get('brand'))}
+  {row('الموديل','Model',d.get('model'))}
+  {row('السيريال','Serial',d.get('serial'))}
+  {row('المعالج','CPU',s.get('cpu',{}).get('model'))}
+  {row('الجيل','CPU generation',s.get('cpu',{}).get('generation'))}
+  {row('الرام','RAM',s.get('ram',{}).get('summary'))}
+  {row('التخزين','Storage',s.get('storage',{}).get('summary'))}
+  {row('كرت الشاشة','GPU',s.get('gpu',{}).get('summary'))}
+  {row('الشاشة','Screen',s.get('screen',{}).get('summary'))}
+  {row('البطارية','Battery',bat.get('summary'))}
+  {row('صحة البطارية','Battery health',tnum(bat.get('health_percent'),'%'))}
+  {row('عدد الدورات','Battery cycles',bat.get('batteries',[{}])[0].get('cycle_count') if bat.get('batteries') else None)}
+  {row('البيوس','BIOS',d.get('bios'))}
+  {row('نوع الجهاز','Chassis',d.get('chassis'))}
+  {row('Secure Boot','Secure Boot',security.get('secure_boot'))}
+  {row('TPM','TPM',tpm.get('summary'))}
+  {row('مفتاح ويندوز','Windows OEM key',key)}
+  {row('الكاميرا','Camera',', '.join((s.get('radios',{}) or {}).get('cameras',[]) or []))}
+  {row('Wi-Fi','Wi-Fi',', '.join((s.get('radios',{}) or {}).get('wifi',[]) or []))}
+  {row('Bluetooth','Bluetooth',', '.join((s.get('radios',{}) or {}).get('bluetooth',[]) or []))}
+  </table></div>
+
+  <div class="card"><h2>الأقراص / Storage health</h2>{disk_html}</div>
+  <div class="card"><h2>الاختبارات / Tests</h2>{''.join(tests_html)}</div>
+  {f'<div class="card"><h2>ملاحظات / Notes</h2><p>{html_escape(report.get("notes"))}</p></div>' if report.get('notes') else ''}
+</div>
+
+<div>
+  <div class="card qr"><h2>QR</h2><img src="data:image/png;base64,{qr_b64}" alt="QR">
+  <div class="kv" style="margin-top:8px">امسح الكود لإدخال المواصفات في النظام<br>Scan to pre-fill the intake system</div></div>
+  {f'<div class="card"><h2>صورة الكاميرا / Camera</h2><img class="snap" src="data:image/jpeg;base64,{snap_b64}"></div>' if snap_b64 else ''}
+  <div class="card"><h2>الملخص / Summary</h2>
+    <div class="kv">Grade: <b>{html_escape(report.get('grade'))}</b></div>
+    <div class="kv">Score: <b>{score}</b></div>
+    <div class="kv">Verdict: <b>{html_escape(verdict)}</b></div>
+    <div class="kv">Reasons: {html_escape(', '.join(report.get('reasons', [])) or '—')}</div>
+  </div>
+</div>
+</div>
+<div class="foot">Generated by {html_escape(APP_NAME)} {APP_VERSION} · {html_escape(report.get('store'))}</div>
+</div></body></html>"""
+    html_path.write_text(html, encoding="utf-8")
+    return {"json": json_path, "html": html_path, "qr": qr_file}
+
+
+def upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
+    url = str(cfg.get("api_url") or "").strip()
+    if not url or not cfg.get("upload_enabled"):
+        return None
+    try:
+        body = json.dumps(report, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"Aether/{APP_VERSION}",
+            "X-Aether-Id": str(report.get("id", "")),
+        }
+        token = str(cfg.get("api_token") or "").strip()
+        if token:
+            headers["X-Aether-Token"] = token
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"ok": True, "raw": raw}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# base test window
+# ---------------------------------------------------------------------------
+
+class TestWindow(tk.Toplevel):
+    """Modal test window with Pass / Fail / Skip result buttons."""
+
+    def __init__(self, parent: "AetherApp", title: str, size: str = "900x620"):
+        super().__init__(parent)
+        self.parent = parent
+        self.result = "Skipped"
+        self.title(title)
+        self.configure(bg=BG)
+        self.geometry(size)
+        self.minsize(700, 480)
+        self.transient(parent)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", lambda: self.finish("Skipped"))
+        self.update_idletasks()
+        # centre
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            x = (self.winfo_screenwidth() - w) // 2
+            y = (self.winfo_screenheight() - h) // 2
+            self.geometry(f"+{max(0,x)}+{max(0,y)}")
+        except Exception:
+            pass
+        self.bind("<Escape>", lambda e: self.finish("Skipped"))
+        self.after(50, self._grab)
+
+    def _grab(self) -> None:
+        try:
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+        except Exception:
+            pass
+
+    def header(self, title: str, subtitle: str = "") -> ttk.Frame:
+        f = ttk.Frame(self, padding=(18, 14, 18, 8))
+        f.pack(fill="x")
+        ttk.Label(f, text=title, style="TestTitle.TLabel").pack(anchor="w")
+        if subtitle:
+            ttk.Label(f, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+        return f
+
+    def footer(self, extra: Optional[tk.Widget] = None) -> ttk.Frame:
+        f = ttk.Frame(self, padding=12)
+        f.pack(side="bottom", fill="x")
+        ttk.Button(f, text="PASS  ✓", style="Pass.TButton",
+                   command=lambda: self.finish("Passed")).pack(side="right", padx=4)
+        ttk.Button(f, text="FAIL  ✕", style="Fail.TButton",
+                   command=lambda: self.finish("Failed")).pack(side="right", padx=4)
+        ttk.Button(f, text="SKIP", style="Skip.TButton",
+                   command=lambda: self.finish("Skipped")).pack(side="right", padx=4)
+        if extra is not None:
+            extra.pack(side="left")
+        return f
+
+    def finish(self, result: str) -> None:
+        self.result = result
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+
+# ---------------------------------------------------------------------------
+# LCD test
+# ---------------------------------------------------------------------------
+
+class ScreenTestWindow(TestWindow):
+    COLORS = ["black", "white", "#ff0000", "#00ff00", "#0000ff",
+              "#00ffff", "#ff00ff", "#ffff00", "#808080"]
+
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "LCD / Screen Test", "1000x700")
+        self.attributes("-fullscreen", True)
+        self.configure(cursor="none")
+        self.idx = 0
+        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Button-1>", lambda e: self.next())
+        self.bind("<space>", lambda e: self.next())
+        self.bind("<Return>", lambda e: self.next())
+        self.bind("<Right>", lambda e: self.next())
+        self.bind("<Escape>", lambda e: self.finish("Failed"))
+        self.after(100, self.next)
+
+    def next(self) -> None:
+        if self.idx >= len(self.COLORS):
+            self.ask_result()
+            return
+        color = self.COLORS[self.idx]
+        self.canvas.configure(bg=color)
+        fg = "black" if color in ("white", "#00ffff", "#ffff00", "#808080") else "white"
+        self.canvas.delete("all")
+        w = self.winfo_screenwidth()
+        h = self.winfo_screenheight()
+        self.canvas.create_text(w // 2, h // 2 - 30,
+                                text=f"COLOR {self.idx + 1} / {len(self.COLORS)}",
+                                fill=fg, font=(FONT, 28, "bold"))
+        self.canvas.create_text(w // 2, h // 2 + 30,
+                                text="Click / SPACE = next   •   ESC = fail",
+                                fill=fg, font=(FONT, 15))
+        self.canvas.create_text(w - 30, h - 25, text="AETHER", fill=fg,
+                                font=(FONT, 11), anchor="se")
+        self.idx += 1
+
+    def ask_result(self) -> None:
+        # draw a normal-looking panel with buttons instead of a native dialog
+        self.canvas.configure(bg=BG)
+        self.canvas.delete("all")
+        w = self.winfo_screenwidth()
+        h = self.winfo_screenheight()
+        self.canvas.create_text(w // 2, h // 2 - 110, text="SCREEN CHECK",
+                                fill=BRAND, font=(FONT, 30, "bold"))
+        self.canvas.create_text(
+            w // 2, h // 2 - 45,
+            text="Were all colors uniform?\nNo lines, banding, dead or stuck pixels?",
+            fill=TEXT, font=(FONT, 18), justify="center")
+        self.canvas.create_text(w // 2, h // 2 + 20,
+                                text="Click PASS if the panel is clean, FAIL if not.",
+                                fill=MUTED, font=(FONT, 14))
+        self._btn(w // 2 - 180, h // 2 + 90, "PASS  ✓", GREEN, "Passed")
+        self._btn(w // 2 + 180, h // 2 + 90, "FAIL  ✕", RED, "Failed")
+
+    def _btn(self, x: int, y: int, text: str, color: str, result: str) -> None:
+        r = 58
+        oval = self.canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="")
+        label = self.canvas.create_text(x, y, text=text, fill="#08111f", font=(FONT, 17, "bold"))
+        for item in (oval, label):
+            self.canvas.tag_bind(item, "<Button-1>", lambda e: self.finish(result))
+
+
+# ---------------------------------------------------------------------------
+# keyboard test
+# ---------------------------------------------------------------------------
+
+class KeyboardTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Keyboard Test", "1280x720")
+        self.keys: Dict[str, tk.Label] = {}
+        self.pressed: set = set()
+        self.header("KEYBOARD TEST", "Press every key once. Green = detected. "
+                                     "Use the button at the bottom to fail missing keys.")
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+
+        alpha_rows = [
+            [("Esc", "Escape", 1), ("F1", "F1", 1), ("F2", "F2", 1), ("F3", "F3", 1),
+             ("F4", "F4", 1), ("F5", "F5", 1), ("F6", "F6", 1), ("F7", "F7", 1),
+             ("F8", "F8", 1), ("F9", "F9", 1), ("F10", "F10", 1), ("F11", "F11", 1),
+             ("F12", "F12", 1)],
+            [("`", "grave", 1), ("1", "1", 1), ("2", "2", 1), ("3", "3", 1), ("4", "4", 1),
+             ("5", "5", 1), ("6", "6", 1), ("7", "7", 1), ("8", "8", 1), ("9", "9", 1),
+             ("0", "0", 1), ("-", "minus", 1), ("=", "equal", 1), ("Backspace", "BackSpace", 2)],
+            [("Tab", "Tab", 2), ("Q", "q", 1), ("W", "w", 1), ("E", "e", 1), ("R", "r", 1),
+             ("T", "t", 1), ("Y", "y", 1), ("U", "u", 1), ("I", "i", 1), ("O", "o", 1),
+             ("P", "p", 1), ("[", "bracketleft", 1), ("]", "bracketright", 1),
+             ("\\", "backslash", 1)],
+            [("Caps", "Caps_Lock", 2), ("A", "a", 1), ("S", "s", 1), ("D", "d", 1),
+             ("F", "f", 1), ("G", "g", 1), ("H", "h", 1), ("J", "j", 1), ("K", "k", 1),
+             ("L", "l", 1), (";", "semicolon", 1), ("'", "apostrophe", 1), ("Enter", "Return", 2)],
+            [("Shift", "Shift_L", 2), ("Z", "z", 1), ("X", "x", 1), ("C", "c", 1),
+             ("V", "v", 1), ("B", "b", 1), ("N", "n", 1), ("M", "m", 1), (",", "comma", 1),
+             (".", "period", 1), ("/", "slash", 1), ("Shift", "Shift_R", 2)],
+            [("Ctrl", "Control_L", 2), ("Win", "Super_L", 1), ("Alt", "Alt_L", 1),
+             ("Space", "space", 6), ("Alt", "Alt_R", 1), ("Menu", "Menu", 1),
+             ("Win", "Super_R", 1), ("Ctrl", "Control_R", 2)],
+        ]
+        nav = [[("Ins", "Insert", 1), ("Del", "Delete", 1), ("Home", "Home", 1),
+                ("End", "End", 1), ("PgUp", "Prior", 1), ("PgDn", "Next", 1)],
+               [("↑", "Up", 1), ("←", "Left", 1), ("↓", "Down", 1), ("→", "Right", 1)]]
+        num = [[("Num", "Num_Lock", 1), ("/", "KP_Divide", 1), ("*", "KP_Multiply", 1),
+                ("-", "KP_Subtract", 1)],
+               [("7", "KP_7", 1), ("8", "KP_8", 1), ("9", "KP_9", 1), ("+", "KP_Add", 1)],
+               [("4", "KP_4", 1), ("5", "KP_5", 1), ("6", "KP_6", 1)],
+               [("1", "KP_1", 1), ("2", "KP_2", 1), ("3", "KP_3", 1), ("Enter", "KP_Enter", 1)],
+               [("0", "KP_0", 2), (".", "KP_Decimal", 1)]]
+
+        def grid(frame: ttk.Frame, rows: List[list]) -> None:
+            for r, row in enumerate(rows):
+                c = 0
+                for txt, ks, span in row:
+                    lab = tk.Label(frame, text=txt, bg="#24344d", fg=TEXT, width=span * 4,
+                                   height=2, relief="raised", bd=1, font=(FONT, 10, "bold"))
+                    lab.grid(row=r, column=c, columnspan=span, padx=1, pady=1, sticky="nsew")
+                    self.keys[ks.lower()] = lab
+                    c += span
+
+        left = ttk.Frame(body)
+        left.pack(side="left", anchor="n")
+        grid(left, alpha_rows)
+        mid = ttk.Frame(body)
+        mid.pack(side="left", anchor="n", padx=18)
+        grid(mid, nav)
+        right = ttk.Frame(body)
+        right.pack(side="left", anchor="n")
+        grid(right, num)
+
+        self.status = ttk.Label(self, text="0 keys detected", style="Muted.TLabel")
+        self.status.pack(anchor="w", padx=18, pady=(0, 4))
+        extra = ttk.Button(self, text="Fail untested keys", style="Skip.TButton",
+                           command=self.fail_missing)
+        self.footer(extra)
+        self.bind("<KeyPress>", self.on_press)
+        self.after(100, self.focus_force)
+
+    def on_press(self, event: tk.Event) -> None:
+        k = str(event.keysym).lower()
+        if k in self.keys:
+            self.keys[k].configure(bg=GREEN, fg="#08111f")
+            self.pressed.add(k)
+        self.status.configure(text=f"{len(self.pressed)} / {len(self.keys)} keys detected")
+
+    def fail_missing(self) -> None:
+        missing = [k for k in self.keys if k not in self.pressed]
+        if missing:
+            self.finish("Failed")
+        else:
+            self.finish("Passed")
+
+
+# ---------------------------------------------------------------------------
+# touchpad test
+# ---------------------------------------------------------------------------
+
+class TouchpadTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Touchpad Test", "860x600")
+        self.header("TOUCHPAD TEST", "Move one finger inside the box, then tap/click. "
+                                     "Draw a circle to prove movement.")
+        info = parent.specs.get("inputs", {}).get("touchpad", "Unknown") if parent.specs else "Unknown"
+        ttk.Label(self, text=f"Detected device: {info}", style="Muted.TLabel").pack(anchor="w", padx=18)
+        self.canvas = tk.Canvas(self, bg=BG2, highlightbackground=BG3, highlightthickness=2)
+        self.canvas.pack(fill="both", expand=True, padx=18, pady=12)
+        self.canvas.create_text(430, 60, text="Draw here", fill=MUTED, font=(FONT, 16))
+        self.points = 0
+        self.max_dist = 0.0
+        self.last = None
+        self.canvas.bind("<B1-Motion>", self.on_move)
+        self.canvas.bind("<Button-1>", self.on_move)
+        self.status = ttk.Label(self, text="Waiting for touchpad input...", style="Muted.TLabel")
+        self.status.pack(anchor="w", padx=18)
+        self.footer()
+
+    def on_move(self, event: tk.Event) -> None:
+        self.points += 1
+        if self.last:
+            d = ((event.x - self.last[0]) ** 2 + (event.y - self.last[1]) ** 2) ** 0.5
+            self.max_dist += d
+        self.last = (event.x, event.y)
+        self.canvas.create_oval(event.x - 3, event.y - 3, event.x + 3, event.y + 3,
+                                fill=BRAND, outline="")
+        self.status.configure(text=f"Movement detected: {int(self.max_dist)} px")
+
+
+# ---------------------------------------------------------------------------
+# audio test
+# ---------------------------------------------------------------------------
+
+class AudioTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Audio Test", "780x560")
+        self.parent = parent
+        self.header("SPEAKERS & MICROPHONE", "Play the tone, then record 3 seconds and play it back.")
+        self.wav_path = parent.report_dir / "mic_test.wav"
+        self.tone_path = parent.report_dir / "tone_test.wav"
+        self._make_tone()
+        self.proc: Optional[subprocess.Popen] = None
+        self.status = ttk.Label(self, text="Ready.", style="SpecValue.TLabel")
+        self.status.pack(anchor="w", padx=18, pady=8)
+        row = ttk.Frame(self, padding=(18, 4))
+        row.pack(fill="x")
+        ttk.Button(row, text="▶ Play test tone", style="Action.TButton",
+                   command=self.play_tone).pack(side="left", padx=4)
+        ttk.Button(row, text="● Record 3s", style="Action.TButton",
+                   command=self.record).pack(side="left", padx=4)
+        ttk.Button(row, text="▶ Play recording", style="Action.TButton",
+                   command=self.play_recording).pack(side="left", padx=4)
+        self.level = ttk.Progressbar(self, maximum=100)
+        self.level.pack(fill="x", padx=18, pady=12)
+        self.footer()
+
+    def _make_tone(self) -> None:
+        try:
+            import math
+            import struct
+            rate = 48000
+            frames = bytearray()
+            for i in range(rate * 2):
+                # left 440 Hz for 1s, right 660 Hz for 1s, then both
+                t = i / rate
+                l = math.sin(2 * math.pi * 440 * t) * (0.35 if t < 1.0 else 0.0)
+                r = math.sin(2 * math.pi * 660 * t) * (0.35 if t >= 1.0 else 0.0)
+                frames += struct.pack("<hh", int(l * 32767), int(r * 32767))
+            with wave.open(str(self.tone_path), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(bytes(frames))
+        except Exception:
+            pass
+
+    def _player(self) -> Optional[List[str]]:
+        if which("paplay"):
+            return ["paplay"]
+        if which("aplay"):
+            return ["aplay", "-q"]
+        return None
+
+    def play_tone(self) -> None:
+        player = self._player()
+        if not player:
+            self.status.configure(text="No paplay/aplay found. Install alsa-utils.")
+            return
+        self.status.configure(text="Playing tone...")
+        try:
+            self.proc = subprocess.Popen(player + [str(self.tone_path)],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self.status.configure(text=f"Playback error: {e}")
+
+    def record(self) -> None:
+        if not which("arecord"):
+            self.status.configure(text="arecord not found. Install alsa-utils.")
+            return
+        self.status.configure(text="Recording 3 seconds...")
+        self.update_idletasks()
+
+        def worker() -> None:
+            try:
+                cmd = ["arecord", "-q", "-d", "3", "-f", "S16_LE", "-r", "48000",
+                       "-c", "1", str(self.wav_path)]
+                subprocess.run(cmd, timeout=8)
+                with wave.open(str(self.wav_path), "rb") as w:
+                    n = w.getnframes()
+                    raw = w.readframes(n)
+                # RMS of signed 16-bit samples
+                import struct
+                samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
+                rms = (sum(s * s for s in samples) / max(1, len(samples))) ** 0.5
+                pct = min(100, int(rms / 32768 * 400))
+                self.after(0, lambda: self._record_done(pct))
+            except Exception as e:
+                msg = str(e)
+                self.after(0, lambda: self.status.configure(text=f"Recording failed: {msg}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _record_done(self, pct: int) -> None:
+        self.level["value"] = pct
+        if pct >= 2:
+            self.status.configure(text=f"Recording OK — signal level {pct}%. Play it back to confirm.")
+        else:
+            self.status.configure(text="Recording is almost silent. Check the microphone / mute key.")
+
+    def play_recording(self) -> None:
+        if not self.wav_path.is_file():
+            self.status.configure(text="No recording yet.")
+            return
+        player = self._player()
+        if not player:
+            return
+        self.status.configure(text="Playing recording...")
+        try:
+            self.proc = subprocess.Popen(player + [str(self.wav_path)],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self.status.configure(text=f"Playback error: {e}")
+
+    def finish(self, result: str) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        super().finish(result)
+
+
+# ---------------------------------------------------------------------------
+# webcam test
+# ---------------------------------------------------------------------------
+
+class WebcamTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Webcam Test", "900x680")
+        self.parent = parent
+        self.header("WEBCAM TEST", "Open the live preview, then capture a snapshot for the report.")
+        self.proc: Optional[subprocess.Popen] = None
+        self.snapshot = parent.report_dir / f"webcam_{int(time.time())}.png"
+        self.image_label = tk.Label(self, bg=BG2, fg=MUTED, text="No snapshot yet",
+                                    font=(FONT, 14))
+        self.image_label.pack(fill="both", expand=True, padx=18, pady=8)
+        self.status = ttk.Label(self, text=self._device_text(), style="Muted.TLabel")
+        self.status.pack(anchor="w", padx=18)
+        row = ttk.Frame(self, padding=(18, 8))
+        row.pack(fill="x")
+        ttk.Button(row, text="Open live preview", style="Action.TButton",
+                   command=self.preview).pack(side="left", padx=4)
+        ttk.Button(row, text="Capture snapshot", style="Action.TButton",
+                   command=self.capture).pack(side="left", padx=4)
+        self.footer()
+
+    def _device_text(self) -> str:
+        cams = self.parent.specs.get("radios", {}).get("cameras", []) if self.parent.specs else []
+        return "Camera: " + (", ".join(cams) if cams else "not detected by /sys")
+
+    def _first_video(self) -> Optional[str]:
+        vids = sorted(Path("/dev").glob("video*"))
+        return str(vids[0]) if vids else None
+
+    def preview(self) -> None:
+        dev = self._first_video()
+        if not dev:
+            self.status.configure(text="No /dev/video* device found.")
+            return
+        if which("ffplay"):
+            cmd = ["ffplay", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
+                   "-i", dev, "-x", "800", "-y", "600"]
+        elif which("mpv"):
+            cmd = ["mpv", f"av://v4l2:{dev}", "--no-audio"]
+        else:
+            self.status.configure(text="ffplay/mpv not found. Use Capture snapshot instead.")
+            return
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.status.configure(text="Live preview opened in a separate window.")
+        except Exception as e:
+            self.status.configure(text=f"Preview error: {e}")
+
+    def capture(self) -> None:
+        dev = self._first_video()
+        if not dev:
+            self.status.configure(text="No /dev/video* device found.")
+            return
+        self.status.configure(text="Capturing...")
+        self.update_idletasks()
+        ok = False
+        # fswebcam is small and writes PNG directly, which Tk can display
+        # without Pillow.  ffmpeg is the fallback if it is installed.
+        if which("fswebcam"):
+            for args in (
+                ["fswebcam", "-d", dev, "-r", "1280x720", "--no-banner", "--png", "9",
+                 str(self.snapshot)],
+                ["fswebcam", "-d", dev, "-r", "1280x720", "--no-banner", str(self.snapshot)],
+            ):
+                try:
+                    subprocess.run(args, timeout=15, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                    if self.snapshot.is_file() and self.snapshot.stat().st_size > 1000:
+                        ok = True
+                        break
+                except Exception:
+                    pass
+        if not ok and which("ffmpeg"):
+            tries = [
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
+                 "-video_size", "1280x720", "-i", dev, "-frames:v", "1", "-y", str(self.snapshot)],
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
+                 "-i", dev, "-frames:v", "1", "-y", str(self.snapshot)],
+            ]
+            for cmd in tries:
+                try:
+                    subprocess.run(cmd, timeout=15, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                    if self.snapshot.is_file() and self.snapshot.stat().st_size > 1000:
+                        ok = True
+                        break
+                except Exception:
+                    pass
+        if ok:
+            try:
+                # Tk 8.6 reads JPEG on Linux if the image is valid; PNG is safer.
+                from PIL import Image, ImageTk  # optional
+                img = Image.open(self.snapshot)
+                img.thumbnail((820, 480))
+                self._imgtk = ImageTk.PhotoImage(img)
+            except Exception:
+                try:
+                    self._imgtk = tk.PhotoImage(file=str(self.snapshot))
+                except Exception:
+                    self._imgtk = None
+            if getattr(self, "_imgtk", None):
+                self.image_label.configure(image=self._imgtk, text="")
+            else:
+                self.image_label.configure(text=f"Snapshot saved:\n{self.snapshot}")
+            self.status.configure(text=f"Snapshot saved: {self.snapshot.name}")
+        else:
+            self.status.configure(text="Capture failed. Try the live preview or check the camera.")
+
+    def finish(self, result: str) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        super().finish(result)
+
+
+# ---------------------------------------------------------------------------
+# Wi-Fi / Bluetooth / USB
+# ---------------------------------------------------------------------------
+
+class WifiTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Wi-Fi Test", "860x620")
+        self.header("WI-FI TEST", "Scan for networks, then ping the internet if a network is connected.")
+        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
+                            font=("DejaVu Sans Mono", 10), wrap="none")
+        self.text.pack(fill="both", expand=True, padx=18, pady=8)
+        row = ttk.Frame(self, padding=(18, 4))
+        row.pack(fill="x")
+        ttk.Button(row, text="Scan networks", style="Action.TButton",
+                   command=self.scan).pack(side="left", padx=4)
+        ttk.Button(row, text="Ping 1.1.1.1", style="Action.TButton",
+                   command=self.ping).pack(side="left", padx=4)
+        self.footer()
+
+    def log(self, msg: str) -> None:
+        self.text.insert("end", msg + "\n")
+        self.text.see("end")
+
+    def scan(self) -> None:
+        if not which("nmcli"):
+            self.log("nmcli not found (NetworkManager).")
+            return
+        self.log("--- nmcli device status ---")
+        self.log(run_cmd(["nmcli", "device", "status"]))
+        self.log("\n--- scan ---")
+        run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
+        time.sleep(1)
+        self.log(run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,CHAN,SECURITY",
+                          "dev", "wifi", "list"], timeout=12))
+
+    def ping(self) -> None:
+        self.log("\n--- ping 1.1.1.1 ---")
+        self.log(run_cmd(["ping", "-c", "3", "-W", "2", "1.1.1.1"], timeout=12))
+
+
+class BluetoothTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Bluetooth Test", "860x620")
+        self.header("BLUETOOTH TEST", "Show the controller and scan for nearby devices.")
+        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
+                            font=("DejaVu Sans Mono", 10), wrap="none")
+        self.text.pack(fill="both", expand=True, padx=18, pady=8)
+        row = ttk.Frame(self, padding=(18, 4))
+        row.pack(fill="x")
+        ttk.Button(row, text="Show controller", style="Action.TButton",
+                   command=self.show).pack(side="left", padx=4)
+        ttk.Button(row, text="Scan 8s", style="Action.TButton",
+                   command=self.scan).pack(side="left", padx=4)
+        self.footer()
+
+    def log(self, msg: str) -> None:
+        self.text.insert("end", msg + "\n")
+        self.text.see("end")
+
+    def show(self) -> None:
+        if not which("bluetoothctl"):
+            self.log("bluetoothctl not found (bluez).")
+            return
+        run_cmd(["rfkill", "unblock", "bluetooth"], timeout=5)
+        self.log(run_cmd(["bluetoothctl", "show"], timeout=8))
+
+    def scan(self) -> None:
+        if not which("bluetoothctl"):
+            self.log("bluetoothctl not found (bluez).")
+            return
+        self.log("--- scan on (8s) ---")
+        self.log(run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=12))
+
+
+class USBTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "USB Test", "900x640")
+        self.header("USB TEST", "Plug a USB stick into each port. The R/W test only writes to removable mounts.")
+        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
+                            font=("DejaVu Sans Mono", 10))
+        self.text.pack(fill="both", expand=True, padx=18, pady=8)
+        row = ttk.Frame(self, padding=(18, 4))
+        row.pack(fill="x")
+        ttk.Button(row, text="List USB devices", style="Action.TButton",
+                   command=self.list_devices).pack(side="left", padx=4)
+        ttk.Button(row, text="List removable mounts", style="Action.TButton",
+                   command=self.list_mounts).pack(side="left", padx=4)
+        ttk.Button(row, text="R/W test", style="Action.TButton",
+                   command=self.rw_test).pack(side="left", padx=4)
+        self.footer()
+
+    def log(self, msg: str) -> None:
+        self.text.insert("end", msg + "\n")
+        self.text.see("end")
+
+    def list_devices(self) -> None:
+        self.log("--- lsusb ---")
+        self.log(run_cmd(["lsusb"]) if which("lsusb") else "lsusb not found")
+
+    def list_mounts(self) -> None:
+        self.log("\n--- removable block devices ---")
+        self.log(run_cmd(["lsblk", "-o", "NAME,RM,RO,TYPE,SIZE,TRAN,MOUNTPOINT"]))
+
+    def rw_test(self) -> None:
+        self.log("\n--- R/W test on removable mounts ---")
+        data = hw.run_json(["lsblk", "-J", "-o", "NAME,RM,RO,TYPE,MOUNTPOINT,LABEL"], timeout=10)
+        if not isinstance(data, dict):
+            self.log("Could not read lsblk JSON.")
+            return
+        mounts: List[Tuple[str, str]] = []
+
+        def walk(node: dict) -> None:
+            if node.get("type") == "part":
+                rm = node.get("rm")
+                ro = node.get("ro")
+                mp = node.get("mountpoint")
+                if rm in (True, 1, "1") and ro not in (True, 1, "1") and mp:
+                    mounts.append((node.get("name", "?"), mp))
+            for child in node.get("children", []) or []:
+                walk(child)
+
+        for n in data.get("blockdevices", []) or []:
+            walk(n)
+        if not mounts:
+            self.log("No writable removable partition is mounted. Plug a USB stick and retry.")
+            return
+        for name, mp in mounts:
+            self.log(f"\n* {name} @ {mp}")
+            try:
+                f = Path(mp) / ".aether_usb_rw_test.tmp"
+                blob = b"AETHER_TEST_" + os.urandom(4096 - 12)
+                f.write_bytes(blob)
+                ok = f.read_bytes()[:8] == b"AETHER_T"
+                f.unlink(missing_ok=True)
+                self.log(f"  - R/W: {'OK' if ok else 'FAIL'}")
+            except Exception as e:
+                self.log(f"  - R/W error: {e}")
+
+
+class BatteryTestWindow(TestWindow):
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Battery & Charger", "760x520")
+        self.header("BATTERY & CHARGER", "Check health, cycles and charger detection.")
+        bat = parent.specs.get("battery", {}) or {}
+        health = bat.get("health_percent")
+        min_h = int(parent.cfg.get("min_battery_health", 70))
+        lines = [
+            f"Health: {health if health is not None else 'N/A'}%",
+            f"Status: {bat.get('summary', 'N/A')}",
+            f"AC adapter: {'Connected' if bat.get('ac_online') else 'Not detected' if bat.get('ac_online') is False else 'Unknown'}",
+            "",
+            "A healthy used laptop should normally be >= 70%.",
+            f"Your pass threshold is {min_h}%.",
+        ]
+        for line in lines:
+            ttk.Label(self, text=line, style="SpecValue.TLabel" if line else "Muted.TLabel").pack(
+                anchor="w", padx=18, pady=2)
+        if health is None:
+            self._suggest = "Passed" if not parent.cfg.get("require_battery", False) else "Failed"
+        else:
+            self._suggest = "Passed" if health >= min_h else "Failed"
+        ttk.Label(self, text=f"Suggested result: {self._suggest}", style="Muted.TLabel").pack(
+            anchor="w", padx=18, pady=(14, 0))
+        self.footer()
+
+    def finish(self, result: str) -> None:
+        super().finish(result)
+
+
+# ---------------------------------------------------------------------------
+# main app
+# ---------------------------------------------------------------------------
+
+class AetherApp(tk.Tk):
+    def __init__(self, cfg: Dict[str, Any], demo: bool = False):
+        super().__init__()
+        self.cfg = cfg
+        self.demo = demo
+        self.title(f"{APP_NAME} {APP_VERSION}")
+        self.configure(bg=BG)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{min(1280, sw)}x{min(800, sh)}+0+0")
+        if cfg.get("fullscreen", True):
+            try:
+                self.attributes("-fullscreen", True)
+            except Exception:
+                pass
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.bind("<F11>", self.toggle_fullscreen)
+        self.bind("<Escape>", lambda e: None)
+
+        self.report_dir = find_data_dir(cfg)
+        self.log_path = self.report_dir / "aether.log"
+        self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self.specs: Dict[str, Any] = {}
+        self.results: Dict[str, str] = {}
+        self.report: Optional[Dict[str, Any]] = None
+        self.report_files: Dict[str, Path] = {}
+        self.current_step = -1
+        self.running = False
+        self.closed = False
+        self.qr_image = None
+
+        self._styles()
+        self._build_ui()
+        self._log(f"Report directory: {self.report_dir}")
+        self._log(f"Config: {cfg.get('_config_path', 'built-in defaults')}")
+        self._log(f"Root: {is_root()} · Linux: {is_linux()} · Demo: {demo}")
+        self.after(300, self._tick)
+        if demo:
+            self.after(500, self.start_demo)
+        elif cfg.get("auto_start", True):
+            self.after(2500, self.start_workflow)
+
+    # ---------------- styling / layout ----------------
+
+    def _styles(self) -> None:
+        self.option_add("*Font", (FONT, 10))
+        s = ttk.Style(self)
+        try:
+            s.theme_use("clam")
+        except Exception:
+            pass
+        s.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
+        s.configure("TFrame", background=BG)
+        s.configure("Card.TFrame", background=BG2)
+        s.configure("TLabel", background=BG, foreground=TEXT)
+        s.configure("Title.TLabel", background=BG, foreground=BRAND, font=(FONT, 30, "bold"))
+        s.configure("Sub.TLabel", background=BG, foreground=MUTED, font=(FONT, 12))
+        s.configure("Step.TLabel", background=BG2, foreground=TEXT, font=(FONT, 12, "bold"))
+        s.configure("StepMuted.TLabel", background=BG2, foreground=MUTED, font=(FONT, 10))
+        s.configure("TestTitle.TLabel", background=BG, foreground=BRAND, font=(FONT, 22, "bold"))
+        s.configure("Muted.TLabel", background=BG, foreground=MUTED, font=(FONT, 10))
+        s.configure("SpecValue.TLabel", background=BG, foreground=TEXT, font=(FONT, 12, "bold"))
+        s.configure("CardTitle.TLabel", background=BG2, foreground=BRAND, font=(FONT, 13, "bold"))
+        s.configure("Action.TButton", background=BRAND, foreground="#08111f",
+                    font=(FONT, 11, "bold"), padding=(14, 9), borderwidth=0)
+        s.map("Action.TButton", background=[("active", "#fb923c")])
+        s.configure("Pass.TButton", background=GREEN, foreground="#08111f",
+                    font=(FONT, 11, "bold"), padding=(14, 9), borderwidth=0)
+        s.map("Pass.TButton", background=[("active", "#4ade80")])
+        s.configure("Fail.TButton", background=RED, foreground="white",
+                    font=(FONT, 11, "bold"), padding=(14, 9), borderwidth=0)
+        s.map("Fail.TButton", background=[("active", "#f87171")])
+        s.configure("Skip.TButton", background=BG3, foreground=TEXT,
+                    font=(FONT, 10, "bold"), padding=(12, 8), borderwidth=0)
+        s.map("Skip.TButton", background=[("active", "#2b3f60")])
+        s.configure("TProgressbar", background=BRAND, troughcolor=BG3, borderwidth=0)
+
+    def _build_ui(self) -> None:
+        root = ttk.Frame(self, padding=18)
+        root.pack(fill="both", expand=True)
+
+        head = ttk.Frame(root)
+        head.pack(fill="x", pady=(0, 12))
+        left = ttk.Frame(head)
+        left.pack(side="left", fill="x", expand=True)
+        ttk.Label(left, text="AETHER // PRIZERO INTAKE", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(left, text="Bootable hardware diagnostics · QR intake · Windows-ready",
+                  style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        self.device_label = ttk.Label(left, text="Scanning hardware...", style="Sub.TLabel")
+        self.device_label.pack(anchor="w", pady=(8, 0))
+        self.clock = ttk.Label(head, text="", style="Sub.TLabel")
+        self.clock.pack(side="right", anchor="ne")
+
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=0, minsize=310)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        # steps card
+        steps_card = ttk.Frame(body, style="Card.TFrame", padding=12)
+        steps_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        ttk.Label(steps_card, text="INTAKE STEPS", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        self.step_widgets: Dict[str, Tuple[ttk.Label, ttk.Label]] = {}
+        for key, label, required in STEP_ORDER:
+            row = ttk.Frame(steps_card, style="Card.TFrame")
+            row.pack(fill="x", pady=3)
+            icon = ttk.Label(row, text="○", style="Step.TLabel", width=2)
+            icon.pack(side="left")
+            name = ttk.Label(row, text=label, style="Step.TLabel")
+            name.pack(side="left", padx=(4, 0))
+            status = ttk.Label(row, text="waiting", style="StepMuted.TLabel")
+            status.pack(side="right")
+            self.step_widgets[key] = (icon, status)
+        ttk.Separator(steps_card).pack(fill="x", pady=10)
+        self.progress = ttk.Progressbar(steps_card, maximum=100)
+        self.progress.pack(fill="x")
+        self.progress_label = ttk.Label(steps_card, text="0%", style="StepMuted.TLabel")
+        self.progress_label.pack(anchor="e", pady=(4, 0))
+        ttk.Separator(steps_card).pack(fill="x", pady=10)
+        self.start_btn = ttk.Button(steps_card, text="START INTAKE", style="Action.TButton",
+                                    command=self.start_workflow)
+        self.start_btn.pack(fill="x", pady=3)
+        ttk.Button(steps_card, text="Scan only (JSON)", style="Skip.TButton",
+                   command=self.scan_only).pack(fill="x", pady=3)
+        ttk.Button(steps_card, text="Open report folder", style="Skip.TButton",
+                   command=self.show_folder).pack(fill="x", pady=3)
+        self.reboot_btn = ttk.Button(steps_card, text=f"Reboot → {self.cfg.get('windows_label', 'Windows')}",
+                                     style="Skip.TButton", command=self.reboot)
+        self.reboot_btn.pack(fill="x", pady=3)
+
+        # right card
+        right = ttk.Frame(body, style="Card.TFrame", padding=12)
+        right.grid(row=0, column=1, sticky="nsew")
+        ttk.Label(right, text="LIVE LOG", style="CardTitle.TLabel").pack(anchor="w")
+        self.log = tk.Text(right, bg="#0A101C", fg=TEXT, relief="flat", insertbackground=TEXT,
+                           font=("DejaVu Sans Mono", 9), wrap="word", state="disabled")
+        self.log.pack(fill="both", expand=True, pady=(8, 0))
+        self.log.tag_configure("ok", foreground=GREEN)
+        self.log.tag_configure("bad", foreground=RED)
+        self.log.tag_configure("warn", foreground=YELLOW)
+        self.log.tag_configure("accent", foreground=BRAND)
+
+        # bottom summary strip
+        self.bottom = ttk.Frame(root)
+        self.bottom.pack(fill="x", pady=(12, 0))
+        self.summary_label = ttk.Label(
+            self.bottom, text="Ready. The test runs automatically in a few seconds.",
+            style="Sub.TLabel")
+        self.summary_label.pack(side="left")
+
+    def toggle_fullscreen(self, _event: Any = None) -> None:
+        try:
+            self.attributes("-fullscreen", not self.attributes("-fullscreen"))
+        except Exception:
+            pass
+
+    # ---------------- logging / queue ----------------
+
+    def _log(self, msg: str, tag: str = "") -> None:
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}\n"
+        try:
+            self.log.configure(state="normal")
+            self.log.insert("end", line, tag)
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        except Exception:
+            print(line, end="")
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except Exception:
+            pass
+
+    def _tick(self) -> None:
+        if self.closed:
+            return
+        try:
+            self.clock.configure(text=datetime.now().strftime("%Y-%m-%d  %H:%M:%S"))
+            while True:
+                kind, payload = self.msg_q.get_nowait()
+                if kind == "log":
+                    self._log(*payload)
+                elif kind == "step":
+                    key, status, text = payload
+                    self._set_step(key, status, text)
+                elif kind == "scan_done":
+                    self._after_scan(payload)
+                elif kind == "scan_only_done":
+                    self.running = False
+                    self.summary_label.configure(text=f"Scan saved: {payload}")
+                    self.start_btn.configure(state="normal")
+                elif kind == "scan_error":
+                    self.running = False
+                    self._log(f"Scan failed: {payload}", "bad")
+                    self.summary_label.configure(text="Scan failed. See log.")
+                    self.start_btn.configure(state="normal")
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        self.after(200, self._tick)
+
+    def _set_step(self, key: str, status: str, text: str = "") -> None:
+        if key not in self.step_widgets:
+            return
+        icon, st = self.step_widgets[key]
+        colors = {"running": (YELLOW, "▶"), "Passed": (GREEN, "✓"),
+                  "Failed": (RED, "✕"), "Skipped": (MUTED, "—"),
+                  "waiting": (MUTED, "○"), "Error": (RED, "!")}
+        color, glyph = colors.get(status, (MUTED, "○"))
+        try:
+            icon.configure(text=glyph, foreground=color)
+            st.configure(text=text or status)
+        except Exception:
+            pass
+
+    def _set_progress(self) -> None:
+        total = len(STEP_ORDER)
+        done = sum(1 for k, _, _ in STEP_ORDER if self.results.get(k) in ("Passed", "Failed", "Skipped", "Error"))
+        pct = int(done / total * 100) if total else 0
+        try:
+            self.progress["value"] = pct
+            self.progress_label.configure(text=f"{pct}%  ({done}/{total})")
+        except Exception:
+            pass
+
+    # ---------------- workflow ----------------
+
+    def start_workflow(self) -> None:
+        if self.running:
+            return
+        self.running = True
+        self.results = {}
+        self.report = None
+        self.report_files = {}
+        self.start_btn.configure(state="disabled")
+        self.summary_label.configure(text="Scanning hardware...")
+        for key, _, _ in STEP_ORDER:
+            self._set_step(key, "waiting", "waiting")
+        self._set_progress()
+        self._log("=" * 62, "accent")
+        self._log("Starting intake workflow", "accent")
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_worker(self) -> None:
+        try:
+            specs = hw.collect_all(include_smart=True)
+            self.msg_q.put(("scan_done", specs))
+        except Exception:
+            self.msg_q.put(("scan_error", traceback.format_exc(limit=4)))
+
+    def _after_scan(self, specs: Dict[str, Any]) -> None:
+        self.specs = specs
+        d = specs.get("device", {})
+        c = specs.get("cpu", {})
+        r = specs.get("ram", {})
+        s = specs.get("storage", {})
+        b = specs.get("battery", {})
+        title = f"{d.get('brand')} {d.get('model')}  ·  SN {d.get('serial')}"
+        self.device_label.configure(text=title)
+        self._log(f"Device: {d.get('brand')} {d.get('model')} / SN {d.get('serial')}", "ok")
+        self._log(f"CPU: {c.get('model')} ({c.get('generation')}) · {c.get('cores')}C/{c.get('threads')}T")
+        self._log(f"RAM: {r.get('summary')} · Storage: {s.get('summary')}")
+        self._log(f"Screen: {specs.get('screen', {}).get('summary')}")
+        self._log(f"Battery: {b.get('summary')} · AC: {b.get('ac_online')}")
+        sec = specs.get("security", {})
+        self._log(f"Secure Boot: {sec.get('secure_boot')} · TPM: {sec.get('tpm', {}).get('summary')}")
+        if sec.get("windows_oem_key"):
+            self._log("Windows OEM key found in firmware (MSDM).", "ok")
+        self.summary_label.configure(text="Hardware scanned. Starting interactive tests...")
+        self._log("Hardware scan complete. Starting tests.", "ok")
+        self.current_step = -1
+        self._next_test()
+
+    def _next_test(self) -> None:
+        self.current_step += 1
+        if self.current_step >= len(STEP_ORDER):
+            self._finish()
+            return
+        key, label, required = STEP_ORDER[self.current_step]
+        self._set_step(key, "running", "running")
+        self._log(f"--- {label} ---", "accent")
+        self.summary_label.configure(text=f"Test {self.current_step + 1}/{len(STEP_ORDER)}: {label}")
+        self.update_idletasks()
+
+        window = None
+        try:
+            if key == "LCD":
+                window = ScreenTestWindow(self)
+            elif key == "Keyboard":
+                window = KeyboardTestWindow(self)
+            elif key == "Touchpad":
+                window = TouchpadTestWindow(self)
+            elif key == "Speakers/Mic":
+                window = AudioTestWindow(self)
+            elif key == "Webcam":
+                window = WebcamTestWindow(self)
+            elif key == "Wi-Fi":
+                window = WifiTestWindow(self)
+            elif key == "Bluetooth":
+                window = BluetoothTestWindow(self)
+            elif key == "USB":
+                window = USBTestWindow(self)
+            elif key == "Battery":
+                window = BatteryTestWindow(self)
+        except Exception:
+            self._log(f"Could not open {label}: {traceback.format_exc(limit=3)}", "bad")
+            self.results[key] = "Error"
+            self._set_step(key, "Error", "error")
+            self._set_progress()
+            self.after(200, self._next_test)
+            return
+
+        if window is None:
+            self.results[key] = "Skipped"
+            self._set_step(key, "Skipped", "skipped")
+            self._set_progress()
+            self.after(100, self._next_test)
+            return
+
+        self.wait_window(window)
+        result = window.result or "Skipped"
+        # Optional tests that are absent can be skipped without penalty; required
+        # tests still need an explicit result.
+        if key == "Webcam" and result == "Skipped" and not self.cfg.get("require_webcam", False):
+            result = "Skipped"
+        if key == "Bluetooth" and result == "Skipped" and not self.cfg.get("require_bluetooth", False):
+            result = "Skipped"
+        self.results[key] = result
+        self._set_step(key, result, result.lower())
+        self._set_progress()
+        tag = "ok" if result == "Passed" else ("bad" if result == "Failed" else "warn")
+        self._log(f"{label}: {result}", tag)
+        self.after(150, self._next_test)
+
+    def _finish(self) -> None:
+        self._log("=" * 62, "accent")
+        self._log("All tests complete. Building report...", "accent")
+        try:
+            self.report = make_report(self.specs, self.results, self.cfg,
+                                      notes=self.cfg.get("notes", ""))
+            snapshot = None
+            # Pick the newest webcam snapshot, if any.
+            snaps = sorted(
+                list(self.report_dir.glob("webcam_*.jpg")) + list(self.report_dir.glob("webcam_*.png")),
+                key=lambda p: p.stat().st_mtime)
+            if snaps:
+                snapshot = snaps[-1]
+            self.report_files = write_reports(self.report, self.report_dir, self.cfg, snapshot)
+            self._log(f"JSON: {self.report_files['json']}", "ok")
+            self._log(f"HTML: {self.report_files['html']}", "ok")
+            self._log(f"QR:   {self.report_files['qr']}", "ok")
+            self._log(f"Score: {self.report['score']}/100 · Grade {self.report['grade']} · {self.report['verdict']}", "ok")
+            self._show_summary()
+            self._upload_async()
+        except Exception:
+            self._log(f"Report failed: {traceback.format_exc(limit=5)}", "bad")
+            self.summary_label.configure(text="Report generation failed. See log.")
+            self.start_btn.configure(state="normal")
+            self.running = False
+
+    def _show_summary(self) -> None:
+        if not self.report:
+            return
+        win = tk.Toplevel(self)
+        win.title("Intake summary")
+        win.configure(bg=BG)
+        win.geometry("980x720")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        win.grab_set()
+        head = ttk.Frame(win, padding=18)
+        head.pack(fill="x")
+        ttk.Label(head, text="INTAKE COMPLETE", style="Title.TLabel").pack(anchor="w")
+        rep = self.report
+        color = GREEN if rep["verdict"] == "READY FOR SALE" else (YELLOW if "REPAIR" in rep["verdict"] else RED)
+        ttk.Label(head, text=f"{rep['score']}/100  ·  Grade {rep['grade']}  ·  {rep['verdict']}",
+                  style="Sub.TLabel").pack(anchor="w", pady=(4, 0))
+        ttk.Label(head, text=f"Report: {self.report_files.get('html', '')}",
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
+
+        body = ttk.Frame(win, padding=18)
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both", expand=True)
+        info = [
+            ("Device", f"{rep['device'].get('brand')} {rep['device'].get('model')}"),
+            ("Serial", rep['device'].get('serial')),
+            ("CPU", rep['specs']['cpu'].get('model')),
+            ("RAM", rep['specs']['ram'].get('summary')),
+            ("Storage", rep['specs']['storage'].get('summary')),
+            ("Screen", rep['specs']['screen'].get('summary')),
+            ("Battery", rep['specs']['battery'].get('summary')),
+            ("Windows key", rep['specs']['security'].get('windows_oem_key') or "—"),
+        ]
+        for k, v in info:
+            row = ttk.Frame(left)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=k, style="Muted.TLabel", width=14).pack(side="left")
+            ttk.Label(row, text=("—" if v in (None, "") else str(v)),
+                      style="SpecValue.TLabel").pack(side="left")
+        ttk.Label(left, text="Tests", style="CardTitle.TLabel").pack(anchor="w", pady=(12, 4))
+        for k, v in rep["tests"].items():
+            row = ttk.Frame(left)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=k, width=18).pack(side="left")
+            ttk.Label(row, text=v, foreground=GREEN if v == "Passed" else (YELLOW if v == "Skipped" else RED)).pack(side="left")
+        ttk.Label(left, text="Technician notes", style="Muted.TLabel").pack(anchor="w", pady=(12, 4))
+        self.notes_text = tk.Text(left, height=4, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT)
+        self.notes_text.pack(fill="x")
+        self.notes_text.insert("1.0", rep.get("notes", ""))
+        ttk.Button(left, text="Save notes & regenerate", style="Skip.TButton",
+                   command=self._save_notes).pack(anchor="w", pady=6)
+
+        right = ttk.Frame(body)
+        right.pack(side="right", fill="y", padx=(18, 0))
+        try:
+            img = tk.PhotoImage(file=str(self.report_files["qr"]))
+            # PhotoImage may not scale; show as-is (QR is ~ (n+8)*10 px).
+            self.qr_image = img
+            tk.Label(right, image=img, bg="white").pack()
+        except Exception:
+            ttk.Label(right, text="QR saved to file").pack()
+        ttk.Label(right, text="Scan with the intake system", style="Muted.TLabel").pack(pady=6)
+        ttk.Button(right, text="Open report folder", style="Action.TButton",
+                   command=self.show_folder).pack(fill="x", pady=4)
+        ttk.Button(right, text="Upload now", style="Skip.TButton",
+                   command=self._upload_now).pack(fill="x", pady=4)
+        ttk.Button(right, text="New intake", style="Skip.TButton",
+                   command=lambda: (win.destroy(), self._reset())).pack(fill="x", pady=4)
+        ttk.Button(right, text="Close", style="Skip.TButton",
+                   command=win.destroy).pack(fill="x", pady=4)
+        win.protocol("WM_DELETE_WINDOW", lambda: (win.destroy(), self._reset()))
+        self.summary_label.configure(text=f"Done: {rep['verdict']} · {rep['score']}/100 · {rep['grade']}")
+        self.start_btn.configure(state="normal")
+        self.running = False
+
+    def _save_notes(self) -> None:
+        if not self.report:
+            return
+        try:
+            notes = self.notes_text.get("1.0", "end").strip()
+            self.report["notes"] = notes
+            self.cfg["notes"] = notes
+            snapshot = None
+            snaps = sorted(
+                list(self.report_dir.glob("webcam_*.jpg")) + list(self.report_dir.glob("webcam_*.png")),
+                key=lambda p: p.stat().st_mtime)
+            if snaps:
+                snapshot = snaps[-1]
+            self.report_files = write_reports(self.report, self.report_dir, self.cfg, snapshot)
+            self._log("Notes saved and report regenerated.", "ok")
+        except Exception:
+            self._log(f"Could not save notes: {traceback.format_exc(limit=3)}", "bad")
+
+    def _upload_async(self) -> None:
+        if not self.report or not self.cfg.get("upload_enabled") or not self.cfg.get("api_url"):
+            return
+        report = self.report
+
+        def worker() -> None:
+            res = upload_report(report, self.cfg)
+            if res and res.get("ok"):
+                url = res.get("url") or res.get("report_url")
+                self.msg_q.put(("log", (f"Uploaded to store system{(' · ' + str(url)) if url else ''}", "ok")))
+                if url:
+                    # Rebuild the QR with the short server URL.
+                    self.cfg["qr_base_url"] = str(url)
+                    report["qr_url"] = str(url)
+                    try:
+                        write_reports(report, self.report_dir, self.cfg)
+                    except Exception:
+                        pass
+            else:
+                err = (res or {}).get("error", "unknown error")
+                self.msg_q.put(("log", (f"Upload failed (offline queue kept): {err}", "warn")))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _upload_now(self) -> None:
+        if not self.report:
+            return
+        res = upload_report(self.report, self.cfg)
+        if res and res.get("ok"):
+            self._log("Upload OK.", "ok")
+        else:
+            self._log(f"Upload failed: {(res or {}).get('error', 'check config')}", "bad")
+
+    def scan_only(self) -> None:
+        if self.running:
+            return
+        self.running = True
+        self._log("Scan-only requested...", "accent")
+        self.summary_label.configure(text="Scanning...")
+        self.start_btn.configure(state="disabled")
+
+        def worker() -> None:
+            try:
+                specs = hw.collect_all(include_smart=True)
+                out = self.report_dir / f"scan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                out.write_text(json.dumps(specs, indent=2, ensure_ascii=False), encoding="utf-8")
+                self.msg_q.put(("log", (f"Scan saved: {out}", "ok")))
+                self.msg_q.put(("scan_only_done", out))
+            except Exception:
+                self.msg_q.put(("scan_error", traceback.format_exc(limit=4)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _reset(self) -> None:
+        self.running = False
+        self.specs = {}
+        self.results = {}
+        self.report = None
+        self.report_files = {}
+        self.current_step = -1
+        self.device_label.configure(text="Scanning hardware...")
+        self.summary_label.configure(text="Ready. Press START INTAKE.")
+        for key, _, _ in STEP_ORDER:
+            self._set_step(key, "waiting", "waiting")
+        self._set_progress()
+        self.start_btn.configure(state="normal")
+
+    def start_demo(self) -> None:
+        self.specs = demo_specs()
+        self.results = {
+            "LCD": "Passed", "Keyboard": "Passed", "Touchpad": "Passed",
+            "Speakers/Mic": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
+            "Bluetooth": "Passed", "USB": "Passed", "Battery": "Passed",
+        }
+        self.device_label.configure(text="DEMO · HP EliteBook 840 G8 · SN DEMO1234")
+        self.report = make_report(self.specs, self.results, self.cfg,
+                                  notes="Demo report generated without hardware.")
+        self.report_files = write_reports(self.report, self.report_dir, self.cfg)
+        self._log(f"Demo report: {self.report_files['html']}", "ok")
+        self._show_summary()
+
+    def show_folder(self) -> None:
+        p = str(self.report_dir)
+        self._log(f"Report folder: {p}")
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(p)
+        except Exception:
+            pass
+        if is_linux() and which("xdg-open"):
+            try:
+                subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+
+    def reboot(self) -> None:
+        win = tk.Toplevel(self)
+        win.title("Reboot")
+        win.configure(bg=BG)
+        win.geometry("520x240")
+        win.transient(self)
+        win.grab_set()
+        win.attributes("-topmost", True)
+        ttk.Label(win, text="REBOOT TO WINDOWS?", style="TestTitle.TLabel").pack(pady=(18, 6))
+        ttk.Label(win, text="Make sure the report is saved.\nThe USB stays in the laptop; "
+                            "choose the Windows ISO from the Ventoy menu.",
+                  style="Sub.TLabel", justify="center").pack()
+        row = ttk.Frame(win)
+        row.pack(pady=18)
+        ttk.Button(row, text="Cancel", style="Skip.TButton", command=win.destroy).pack(side="left", padx=6)
+        def do() -> None:
+            win.destroy()
+            self._log("Rebooting...", "warn")
+            try:
+                os.sync()
+            except Exception:
+                pass
+            cmd = str(self.cfg.get("reboot_command") or "systemctl reboot")
+            try:
+                subprocess.Popen(cmd.split(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                self._log(f"Reboot failed: {e}", "bad")
+        ttk.Button(row, text="Reboot now", style="Fail.TButton", command=do).pack(side="left", padx=6)
+
+    def on_close(self) -> None:
+        self.closed = True
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# demo data / CLI
+# ---------------------------------------------------------------------------
+
+def demo_specs() -> Dict[str, Any]:
+    return {
+        "collected_at": now_iso(),
+        "device": {
+            "brand": "HP", "model": "EliteBook 840 G8", "version": "",
+            "serial": "DEMO1234", "uuid": "00000000-0000-0000-0000-000000000000",
+            "board": "HP 840 G8", "bios": "T70 Ver. 01.12.00 03/10/2024",
+            "chassis": "Notebook", "hostname": "aether", "os": "Aether Live",
+            "kernel": "6.1.0-aether",
+        },
+        "cpu": {"model": "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", "vendor": "GenuineIntel",
+                "generation": "11th Gen", "sockets": 1, "cores": 4, "threads": 8,
+                "max_mhz": 4700.0},
+        "ram": {"total_gb": 16.0, "summary": "16 GB DDR4-3200 (2 modules)",
+                "modules": [{"slot": "SODIMM0", "size_gb": 8.0, "type": "DDR4",
+                             "speed_mts": 3200, "manufacturer": "Samsung", "part": "M471A1K43DB1-CWE"},
+                            {"slot": "SODIMM1", "size_gb": 8.0, "type": "DDR4",
+                             "speed_mts": 3200, "manufacturer": "Samsung", "part": "M471A1K43DB1-CWE"}],
+                "slots_used": 2, "slots_total": 2},
+        "storage": {"total_bytes": 512110190592, "total": "512.1 GB",
+                    "summary": "512.1 GB SSD (Samsung MZVLB512HBJQ-000H1)",
+                    "health": "Passed",
+                    "disks": [{"device": "/dev/nvme0n1", "name": "nvme0n1",
+                               "size_bytes": 512110190592, "size": "512.1 GB",
+                               "model": "Samsung MZVLB512HBJQ-000H1", "serial": "S4DEMO",
+                               "transport": "nvme", "kind": "SSD", "removable": False,
+                               "health": "PASSED",
+                               "smart": {"available": True, "health": "PASSED",
+                                         "power_on_hours": 1420, "power_cycles": 210,
+                                         "temperature_c": 36, "percentage_used": 4,
+                                         "available_spare": 100, "bytes_written": 8123456789,
+                                         "media_errors": 0, "raw": ""}}]},
+        "gpu": {"adapters": ["Intel Corporation TigerLake-LP GT2 [Iris Xe Graphics]"],
+                "summary": "Intel Corporation TigerLake-LP GT2 [Iris Xe Graphics]"},
+        "screen": {"panels": [], "summary": '14.0" 1920x1080 60Hz (BOE 0x095F)'},
+        "battery": {"present": True, "ac_online": True,
+                    "batteries": [{"name": "BAT0", "health_percent": 91, "design_wh": 53.0,
+                                   "full_wh": 48.2, "cycle_count": 120, "charge_percent": 87,
+                                   "status": "Charging", "technology": "Li-ion",
+                                   "manufacturer": "HP", "model": "Primary", "serial": "DEMO"}],
+                    "summary": "91% health, 120 cycles, 48.2/53.0 Wh, Charging",
+                    "health_percent": 91, "grade": "A"},
+        "security": {"secure_boot": "Enabled",
+                     "tpm": {"present": True, "version": "TPM 2.0", "summary": "TPM 2.0"},
+                     "windows_oem_key": "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"},
+        "inputs": {"names": ["AT Translated Set 2 keyboard", "SynPS/2 Synaptics TouchPad"],
+                   "touchpad": "Detected", "keyboard_backlight": "Yes"},
+        "radios": {"wifi": ["wlan0"], "ethernet": ["enp0s31f6"], "bluetooth": ["hci0"],
+                   "cameras": ["Integrated Camera: Integrated Camera"]},
+        "usb": [{"vendor_id": "8087", "product_id": "0a2b", "product": "Bluetooth", "manufacturer": "Intel"}],
+        "audio": {"cards": ["PCH: HDA-Intel - HDA Intel PCH"], "summary": "PCH: HDA-Intel"},
+        "title": "HP EliteBook 840 G8 Intel Core i7-1165G7 16 GB DDR4 512 GB SSD",
+    }
+
+
+def run_cli(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.demo:
+        specs = demo_specs()
+        results = {k: "Passed" for k, _, _ in STEP_ORDER}
+        report = make_report(specs, results, cfg, notes="Demo report generated by CLI.")
+        out = Path(args.out or (Path.cwd() / "demo_reports"))
+        files = write_reports(report, out, cfg)
+        print(json.dumps({k: str(v) for k, v in files.items()}, indent=2))
+        print(f"score={report['score']} grade={report['grade']} verdict={report['verdict']}")
+        return 0
+    if args.scan:
+        specs = hw.collect_all(include_smart=True)
+        print(json.dumps(specs, indent=2, ensure_ascii=False))
+        return 0
+    return 2
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Aether Diagnostics / PRIZERO intake")
+    parser.add_argument("--scan", action="store_true", help="print hardware JSON and exit")
+    parser.add_argument("--demo", action="store_true", help="generate a demo report and exit")
+    parser.add_argument("--no-gui", action="store_true", help="do not open the GUI")
+    parser.add_argument("--config", help="path to aether_config.json")
+    parser.add_argument("--out", help="output directory for --demo")
+    parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
+    args = parser.parse_args()
+
+    if args.scan or args.demo:
+        return run_cli(args)
+
+    if not is_linux():
+        print("This app is designed for Linux. Use --demo to test the report on Windows.")
+        return 2
+    if not is_root():
+        print("Aether must run as root on the live USB:  sudo python3 aether_diag.py")
+        return 2
+    try:
+        cfg = load_config(args.config)
+        app = AetherApp(cfg)
+        app.mainloop()
+        return 0
+    except Exception:
+        err = traceback.format_exc()
+        try:
+            (Path.home() / "aether_fatal_error.txt").write_text(err, encoding="utf-8")
+        except Exception:
+            pass
+        print(err, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

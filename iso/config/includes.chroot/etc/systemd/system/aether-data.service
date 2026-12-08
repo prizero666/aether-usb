@@ -1,0 +1,14 @@
+[Unit]
+Description=Mount the Aether/Ventoy data partition
+After=local-fs.target
+Before=getty@tty1.service
+ConditionPathExists=/usr/local/sbin/aether-mount-data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aether-mount-data
+RemainAfterExit=yes
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,35 @@
+PRIZERO / AETHER — QUICK START
+============================================================
+
+1) BUILD THE ISO
+   GitHub: Actions -> "Build Aether live ISO" -> Run workflow
+           Download the artifact -> unzip -> Aether-Diagnostics.iso
+   Linux : cd iso && sudo ./build.sh
+   Output: iso/Aether-Diagnostics.iso
+
+2) MAKE THE USB (Windows, elevated PowerShell)
+   cd usb
+   powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
+     -WindowsIso "D:\ISO\Win11.iso"
+
+3) BOOT THE LAPTOP
+   F9 (HP) / F12 (Dell/Lenovo) / Esc (Asus)
+   Choose the USB. If Secure Boot blocks Ventoy, enroll the key once.
+
+4) INTAKE
+   Aether starts automatically. Follow the tests.
+   At the end: QR + score + HTML report on the USB.
+
+5) WINDOWS
+   Reboot -> Ventoy -> "Install Windows".
+   "Boot with template" = WIPE + automatic Windows 11 Pro.
+   "Boot without template" = normal Windows setup.
+
+6) CONNECT TO THE STORE
+   Edit aether_config.json on the USB root:
+     api_url, api_token, upload_enabled=true, qr_base_url
+   Deploy server/intake.php and run server/schema.sql.
+
+WARNING: The Windows template erases the internal disk.
+Default Windows login after auto-install: PRIZERO / PZ_Intake_2026!
+Change it after the first login.

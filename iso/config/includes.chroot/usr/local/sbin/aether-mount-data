@@ -1,0 +1,61 @@
+#!/bin/bash
+# Mount the persistent Ventoy data partition (or any writable removable
+# partition) at /mnt/aether-data and tell the app where to write reports.
+set -u
+
+TARGET=/mnt/aether-data
+mkdir -p "$TARGET" /run/aether
+echo "/root/Aether_Reports" >/run/aether/data_dir
+
+log() { echo "aether-mount: $*"; }
+
+is_mounted() { mountpoint -q "$TARGET" 2>/dev/null; }
+
+try_mount() {
+  local dev="$1" fstype="${2:-auto}"
+  [ -e "$dev" ] || return 1
+  if [ "$fstype" = "auto" ]; then
+    mount -o rw,nofail,uid=0,gid=0,umask=000 "$dev" "$TARGET" 2>/dev/null && return 0
+  else
+    mount -t "$fstype" -o rw,nofail,uid=0,gid=0,umask=000 "$dev" "$TARGET" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+# 1) Ventoy / Aether labelled partition.
+for label in Ventoy AETHER-DATA AETHER PZ-DATA; do
+  dev="/dev/disk/by-label/$label"
+  [ -e "$dev" ] || continue
+  if is_mounted; then break; fi
+  for fs in exfat vfat ntfs auto; do
+    if try_mount "$dev" "$fs"; then
+      log "mounted $dev ($label, $fs)"
+      echo "$TARGET" >/run/aether/data_dir
+      exit 0
+    fi
+  done
+done
+
+# 2) Any removable, writable partition that is not already the live root.
+if command -v lsblk >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  while IFS=$'\t' read -r name fstype; do
+    [ -n "$name" ] || continue
+    [ -n "$fstype" ] || continue
+    dev="/dev/$name"
+    if findmnt -n -o TARGET --source "$dev" 2>/dev/null | grep -q '^/$'; then
+      continue
+    fi
+    if is_mounted; then break; fi
+    for fs in "$fstype" auto; do
+      if try_mount "$dev" "$fs"; then
+        log "mounted fallback $dev ($fstype)"
+        echo "$TARGET" >/run/aether/data_dir
+        exit 0
+      fi
+    done
+  done < <(lsblk -J -o NAME,RM,TYPE,FSTYPE 2>/dev/null \
+           | jq -r '.. | objects | select(.type=="part" and (.rm==true or .rm==1)) | [.name, (.fstype // "")] | @tsv' 2>/dev/null)
+fi
+
+log "no writable removable partition found; reports go to /root/Aether_Reports"
+exit 0

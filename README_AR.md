@@ -1,0 +1,253 @@
+<div dir="rtl">
+
+# AETHER × PRIZERO — فلاشة استلام اللابتوب
+
+فلاشة واحدة بتبوّت على **BIOS القديم و UEFI**، بتشغّل نظام Linux خفيف أوتوماتيك، بتعمل فحص كامل للابتوب، بتطلع **QR** بالمواصفات، **تقرير HTML/JSON**، وبعد كده تقدر تنزّل **Windows** من نفس الفلاشة.
+
+> **ملاحظة مهمة:** الـ ISO نفسه مش ممكن يتولد على Windows. المشروع ده جاهز للبناء على GitHub Actions (مجاني) أو على Ubuntu/WSL. اتبع “طريقة البناء” تحت. أول ما الـ ISO يتولد، هتحطه في `dist/Aether-Diagnostics.iso` وتشغّل `usb/make_usb.ps1`.
+
+---
+
+## 1) اللي هتحتاجه
+
+- فلاشة **16 GB** أو أكبر (مش أقل من 12 GB).
+- Windows ISO رسمي (Windows 10 أو 11 x64) — من microsoft.com. **مش** ISO معدّل.
+- إنترنت لتحميل Ventoy وأول بناء للـ ISO.
+- لابتوب للاختبار (يفضل جهاز قديم الأول).
+
+---
+
+## 2) شكل الفلاشة النهائي
+
+```
+USB (Ventoy)
+├── Aether-Diagnostics.iso          ← نظام الفحص
+├── Windows/
+│   └── Win11.iso                   ← ويندوز
+├── ventoy/
+│   ├── ventoy.json                 ← قائمة البوت + Auto Install
+│   └── autounattend-win11.xml      ← تثبيت ويندوز بدون أسئلة (يمسح القرص)
+├── aether_config.json              ← إعدادات الربط بالسيستم (تعدلها من Windows)
+└── README-FIRST.txt
+```
+
+عند البوت بتظهر قائمة:
+
+1. **Aether Diagnostics** — الفحص (هي الافتراضي بعد 15 ثانية).
+2. **Install Windows** — تثبيت ويندوز. لو اخترت “boot with template” هي **يمسح القرص** ويثبت أوتوماتيك.
+
+---
+
+## 3) طريقة بناء الـ ISO
+
+### الطريقة الأسهل: GitHub Actions (مجاني، مفيش Linux عندك)
+
+1. اعمل Repository جديد على GitHub (Private أو Public).
+2. ارفع محتويات فولدر `AetherUSB` كلها (مش محتاج تعرف Git؛ اسحب الفولدر على واجهة GitHub).
+3. افتح تبويب **Actions** → **Build Aether live ISO** → **Run workflow**.
+4. استنى 20–40 دقيقة. هتلاقي ملف `Aether-Diagnostics-ISO.zip` في الـ Artifact.
+5. فك الضغط → `Aether-Diagnostics.iso`.
+
+> لو الـ Repository Public وعملت Tag اسمه `v1.0.0`، الـ Workflow هيعمل Release فيه الـ ISO جاهز للتحميل مباشرة.
+
+### الطريقة الثانية: Ubuntu / WSL
+
+```bash
+sudo apt-get update
+sudo apt-get install -y live-build debootstrap squashfs-tools xorriso \
+  isolinux syslinux syslinux-common syslinux-efi grub-pc-bin \
+  grub-efi-amd64-bin grub-efi-amd64-signed shim-signed mtools dosfstools
+
+cd AetherUSB/iso
+sudo ./build.sh
+# الناتج: iso/Aether-Diagnostics.iso
+```
+
+### الطريقة الثالثة: بناء محلي على جهاز Linux
+
+نفس الأوامر فوق. أي توزيعة Debian/Ubuntu حديثة تنفع.
+
+---
+
+## 4) تجهيز الفلاشة (Windows)
+
+1. حط `Aether-Diagnostics.iso` في `AetherUSB\dist\`.
+2. حط Windows ISO في نفس الفولدر (أو مرره بالمسار).
+3. افتح **PowerShell كـ Administrator**:
+
+```powershell
+cd "C:\Users\PRI ZERO\Documents\Default Project\AetherUSB\usb"
+powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
+  -WindowsIso "D:\ISO\Win11_23H2_English_x64.iso"
+```
+
+السكربت هيعمل:
+
+- تحميل Ventoy تلقائي.
+- اختيار الفلاشة بالرقم (اتأكد من المساحة والموديل).
+- مسح الفلاشة وتثبيت Ventoy (MBR + Secure Boot support).
+- نسخ الـ ISO و Windows وملفات الإعداد.
+- عمل Eject.
+
+> لو السكربت فشل في تثبيت Ventoy، هيفتح لك واجهة Ventoy. اختار الفلاشة و **Install**، وبعدها شغّل السكربت تاني.
+
+### تجهيز يدوي (لو مش عايز السكربت)
+
+1. نزّل Ventoy Windows zip من GitHub Releases.
+2. شغّل `Ventoy2Disk.exe` → اختار الفلاشة → **Install** (MBR).
+3. انسخ `Aether-Diagnostics.iso` إلى root الفلاشة.
+4. اعمل فولدر `Windows` وانسخ فيه Windows ISO.
+5. اعمل فولدر `ventoy` وانسخ `ventoy.json` و`autounattend-win11.xml`.
+6. عدّل `__WINDOWS_ISO__` في `ventoy.json` لاسم ملف الويندوز.
+7. انسخ `aether_config.json` إلى root الفلاشة.
+
+---
+
+## 5) البوت والاستلام
+
+1. حط الفلاشة في اللابتوب.
+2. اضغط مفتاح البوت: **F12 / F9 / F10 / F8 / Esc** حسب الماركة (HP: F9، Dell: F12، Lenovo: F12/F8، Asus: Esc/F8).
+3. اختار الفلاشة (USB / UEFI: USB).
+4. لو Secure Boot شغال: من Ventoy اختار **Enroll key** واعمل enroll، أو عطّل Secure Boot من الـ BIOS مؤقتًا.
+5. اختار **Aether Diagnostics** (أو استنى 15 ثانية).
+6. التطبيق هيبدأ لوحده:
+   - فحص المواصفات (CPU/RAM/SSD/SMART/شاشة/بطارية/TPM/مفتاح ويندوز).
+   - اختبار الشاشة (ألوان) — دوس/كليك للانتقال، Esc = فشل.
+   - الكيبورد — دوس كل زر، أو “Fail untested keys”.
+   - Touchpad — ارسم داخل المربع.
+   - السماعات والمايك — شغّل النغمة، سجّل 3 ثواني، شغّل التسجيل.
+   - الكاميرا — افتح المعاينة أو التقط صورة.
+   - Wi-Fi / Bluetooth / USB.
+   - البطارية والشاحن.
+7. في الآخر:
+   - شاشة ملخص فيها **الدرجة /100** و**التقييم A/B/C/D/F** و**QR**.
+   - التقرير محفوظ في `Aether_Reports` على الفلاشة.
+   - امسح الـ QR بالموبايل أو من صفحة الـ intake.
+
+### ماذا يعني التقييم؟
+
+- **A (90–100)**: جاهز للبيع.
+- **B (78–89)**: جاهز مع ملاحظات بسيطة.
+- **C (65–77)**: يحتاج صيانة/قطع.
+- **D (50–64)**: يحتاج صيانة كبيرة.
+- **F (<50)**: قطع غيار.
+
+---
+
+## 6) تثبيت Windows بعد الفحص
+
+1. من شاشة الملخص دوس **Reboot** (أو أعد تشغيل الجهاز).
+2. من قائمة Ventoy اختار **Install Windows**.
+3. هتظهر قائمة صغيرة:
+   - **Boot with template** = تثبيت أوتوماتيك **ويمسح القرص بالكامل**. استخدمها بس لو الجهاز متجهز ومفيش بيانات.
+   - **Boot without template** = تثبيت ويندوز العادي (تختار أنت الأقراص).
+4. التثبيت الأوتوماتيك:
+   - يمسح أول قرص داخلي (مش الفلاشة).
+   - يعمل EFI + MSR + Windows partitions.
+   - يثبت Windows 11 Pro (غيّر الاسم في `autounattend-win11.xml` لو نسختك مختلفة).
+   - يعمل Local Account: `PRIZERO` / `PZ_Intake_2026!` — **غيّر الباسورد بعد أول دخول**.
+   - يغيّر اسم الجهاز لـ `PZ-<serial>` من الـ BIOS.
+   - يضبط التوقيت على مصر ويوقف الـ hibernation.
+
+> **تحذير:** الـ template بيمسح القرص. خد Backup لأي بيانات مهمة قبل ما تختاره.
+
+---
+
+## 7) ربط الفلاشة بالسيستم بتاعك
+
+عندك طريقتين:
+
+### أ) QR + تقرير (بدون أي سيرفر)
+
+الـ QR فيه JSON مختصر:
+
+```json
+{"v":1,"id":"AETH-...","sn":"...","brand":"HP","model":"...","cpu":"...","ram":"...","ssd":"...","bat":91,"grade":"A","score":100,"verdict":"READY FOR SALE"}
+```
+
+أي قارئ QR هيقرأه. تقدر تدخله يدوي في المتجر، أو تعمله Import.
+
+### ب) ربط كامل مع المتجر (موصى به)
+
+1. ارفع `server/intake.php` و`server/intake_view.php` على موقعك (مثلًا `https://prizero.net/aether/`).
+2. افتح phpMyAdmin ونفّذ `server/schema.sql` (بيعمل جدول `aether_intakes` فقط، مش بيلمس أي جدول تاني).
+3. عدّل في `intake.php`:
+   - `DB_NAME`, `DB_USER`, `DB_PASS`.
+   - `TOKEN` = نص طويل عشوائي (25+ حرف).
+   - `BASE_URL` = رابط `intake.php`.
+4. على الفلاشة، افتح `aether_config.json` وعدّل:
+
+```json
+{
+  "api_url": "https://prizero.net/aether/intake.php",
+  "api_token": "نفس الـ TOKEN",
+  "upload_enabled": true,
+  "qr_base_url": "https://prizero.net/aether/intake.php"
+}
+```
+
+5. بعد كده كل استلام:
+   - التقرير بيترفع تلقائيًا (لو فيه نت).
+   - لو مفيش نت، بيتحفظ على الفلاشة، والـ QR بيبقى JSON.
+   - لما النت يرجع، تقدر تدوس **Upload now** من شاشة الملخص.
+
+> **مهم:** الإعدادات بتتقري من `aether_config.json` اللي في root الفلاشة قبل `/opt/aether/aether_config.json`، فمش محتاج تعيد بناء الـ ISO لما تغيّر الربط.
+
+---
+
+## 8) أوامر مفيدة
+
+```bash
+# فحص سريع وطباعة JSON (من غير واجهة)
+sudo python3 /opt/aether/aether_diag.py --scan
+
+# تقرير تجريبي بدون جهاز (للاختبار)
+python3 /opt/aether/aether_diag.py --demo --no-gui --out /tmp/aether-demo
+```
+
+---
+
+## 9) حل المشاكل
+
+| المشكلة | الحل |
+|---|---|
+| الفلاشة مش بتظهر في البوت | عطّل **Fast Boot** و**Secure Boot** من الـ BIOS، وجرب منفذ USB 2.0. |
+| Ventoy بيقول Secure Boot | من قائمة Ventoy اختار **Enroll key** → **Continue** → أعد التشغيل. |
+| الشاشة سوداء بعد البوت | جرّب من قائمة Ventoy: **Boot in grub2 mode** أو **wimboot mode**. |
+| Wi-Fi مش شغال | بعض الكروت محتاجة firmware غير متوفر. استخدم كابل Ethernet أو موبايل Hotspot. |
+| الكاميرا مش بتظهر | جرّب “Capture snapshot” بدل المعاينة. بعض الكاميرات بتشتغل على `/dev/video1`. |
+| الصوت مش شغال | اتأكد إن مفتاح Mute/GI off، وجرب “Play test tone”. |
+| مفيش تقرير على الفلاشة | الفلاشة ممكن تكون امتلأت أو الـ partition مقفولة. التقرير هيكون في `/root/Aether_Reports`، انسخه. |
+| Windows مش بيثبت | غيّر `Windows 11 Pro` في `autounattend-win11.xml` لاسم النسخة عندك، أو اختبر “Boot without template”. |
+| Windows بيمسح القرص الغلط | الـ template بياخد أول قرص غير الفلاشة. فصل أي هارد خارجي قبل التثبيت. |
+| الـ ISO مش بيتبني | تأكد إنك بتستخدم Ubuntu 22.04+ أو Debian 12، واقرأ آخر 100 سطر من الـ Action log. |
+
+---
+
+## 10) الأمان
+
+- التطبيق بيعمل **كل حاجة على الفلاشة**، مش بيكتب على قرص العميل.
+- الـ Windows key بيظهر في التقرير الداخلي only، ومش بيتحط في الـ QR.
+- `intake.php` محمي بـ Token. غيّره وغير باسورد ويندوز الافتراضي.
+- الـ autounattend فيه باسورد مكتوب؛ استخدمه مؤقتًا وغيّره بعد أول دخول.
+
+---
+
+## 11) الملفات المهمة
+
+| الملف | وظيفته |
+|---|---|
+| `app/aether_diag.py` | التطبيق + الاختبارات + التقرير |
+| `app/aether_hw.py` | قراءة المواصفات (DMI/EDID/SMART/TPM…) |
+| `app/aether_qr.py` | QR encoder + PNG (بدون مكتبات خارجية) |
+| `app/aether_config.json` | الإعدادات الافتراضية |
+| `iso/build.sh` | بناء الـ ISO |
+| `iso/config/**` | إعدادات الـ Live ISO (autologin, kiosk, mount) |
+| `usb/make_usb.ps1` | تجهيز فلاشة Ventoy كاملة |
+| `usb/ventoy.json` | قائمة البوت و Auto Install |
+| `usb/autounattend-win11.xml` | تثبيت Windows أوتوماتيك |
+| `server/intake.php` | استقبال التقارير في المتجر |
+| `server/schema.sql` | جدول `aether_intakes` |
+| `docs/BUGS_AND_FIXES_AR.md` | كل أخطاء الكود القديم والإصلاحات |
+
+</div>

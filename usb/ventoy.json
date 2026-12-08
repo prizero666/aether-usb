@@ -1,0 +1,33 @@
+{
+  "control": [
+    { "VTOY_DEFAULT_MENU_MODE": "0" },
+    { "VTOY_TREE_VIEW_MENU_STYLE": "1" },
+    { "VTOY_MENU_TIMEOUT": "15" },
+    { "VTOY_DEFAULT_IMAGE": "/Aether-Diagnostics.iso" },
+    { "VTOY_DEFAULT_SEARCH_ROOT": "/" },
+    { "VTOY_MAX_SEARCH_LEVEL": "1" },
+    { "VTOY_SECONDARY_BOOT_MENU": "0" },
+    { "VTOY_WIN11_BYPASS_CHECK": "1" },
+    { "VTOY_WIN11_BYPASS_NRO": "1" },
+    { "VTOY_SECURE_BOOT_POLICY": "0" },
+    { "VTOY_MENU_LANGUAGE": "en_US" }
+  ],
+  "menu_alias": [
+    {
+      "image": "/Aether-Diagnostics.iso",
+      "alias": "1) Aether Diagnostics - laptop intake (recommended)"
+    },
+    {
+      "image": "/Windows/__WINDOWS_ISO__",
+      "alias": "2) Install Windows - WIPES THE DISK"
+    }
+  ],
+  "auto_install": [
+    {
+      "image": "/Windows/__WINDOWS_ISO__",
+      "template": "/ventoy/autounattend-win11.xml",
+      "autosel": 0,
+      "timeout": 20
+    }
+  ]
+}

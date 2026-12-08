@@ -1,0 +1,76 @@
+#!/bin/bash
+# Runs inside the live-build chroot, before the squashfs is created.
+set -e
+
+echo "[aether] enabling services..."
+systemctl enable getty@tty1.service 2>/dev/null || true
+systemctl enable NetworkManager.service 2>/dev/null || true
+systemctl enable aether-data.service 2>/dev/null || true
+systemctl enable bluetooth.service 2>/dev/null || true
+
+# Root autologin on tty1 -> startx -> openbox -> aether app.
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+cat >/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
+EOF
+
+# No console blanking, and no Linux console cursor on the kiosk.
+mkdir -p /etc/systemd/system/console-blank.service.d
+cat >/etc/systemd/system/console-blank.service <<'EOF'
+[Unit]
+Description=Disable console blanking for Aether kiosk
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'setterm -blank 0 -powersave off -cursor off >/dev/tty1 2>/dev/null || true'
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl enable console-blank.service 2>/dev/null || true
+
+# Cairo time, English locale with Arabic keyboard layout available.
+ln -sf /usr/share/zoneinfo/Africa/Cairo /etc/localtime || true
+sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true
+sed -i 's/^# *ar_EG.UTF-8 UTF-8/ar_EG.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true
+locale-gen 2>/dev/null || true
+
+# Hostname + issue banner.
+echo aether >/etc/hostname
+cat >/etc/issue <<'EOF'
+
+  AETHER DIAGNOSTICS  ·  PRIZERO INTAKE
+  Starting the kiosk, please wait...
+
+EOF
+
+# Make sure the app and helpers are executable.
+chmod 0755 /usr/local/sbin/aether-mount-data 2>/dev/null || true
+chmod 0755 /root/.xinitrc 2>/dev/null || true
+chmod 0755 /root/.config/openbox/autostart 2>/dev/null || true
+chmod 0755 /opt/aether/aether_diag.py 2>/dev/null || true
+chown -R root:root /opt/aether 2>/dev/null || true
+
+# Aether writes logs/reports here before the USB is mounted.
+mkdir -p /root/Aether_Reports /run/aether
+
+# NetworkManager should not randomise MAC during Wi-Fi scans (some APs hide SSIDs).
+mkdir -p /etc/NetworkManager/conf.d
+cat >/etc/NetworkManager/conf.d/aether.conf <<'EOF'
+[main]
+dhcp=internal
+[device]
+wifi.scan-rand-mac-address=no
+EOF
+
+# Keep USB storage mounted read/write for the report partition.
+mkdir -p /etc/udev/rules.d
+cat >/etc/udev/rules.d/99-aether-usb.rules <<'EOF'
+# Keep removable storage powered; do not auto-suspend USB controllers.
+ACTION=="add", SUBSYSTEM=="usb", TEST=="power/control", ATTR{power/control}="on"
+EOF
+
+apt-get clean
+rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* 2>/dev/null || true
+echo "[aether] chroot hook done."

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+demo_reports/
+dist/*.iso
+dist/*.zip
+iso/*.iso
+iso/*.iso.sha256
+iso/.build/
+usb_build.log
+*.log
+_test_qr*.png

@@ -1,0 +1,23 @@
+{
+  "store_name": "PRIZERO ELECTRONICS",
+  "technician": "",
+  "api_url": "",
+  "api_token": "",
+  "qr_base_url": "",
+  "upload_enabled": false,
+  "auto_start": true,
+  "fullscreen": true,
+  "currency": "EGP",
+  "min_battery_health": 70,
+  "require_webcam": false,
+  "require_bluetooth": false,
+  "require_battery": false,
+  "include_windows_key": true,
+  "qr_ecc": "M",
+  "max_qr_version": 24,
+  "data_dir": "",
+  "report_lang": "both",
+  "windows_label": "Windows 11",
+  "reboot_command": "systemctl reboot",
+  "notes": ""
+}
