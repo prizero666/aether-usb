@@ -1031,7 +1031,7 @@ class WebcamTestWindow(TestWindow):
         self.parent = parent
         self.header("WEBCAM TEST", "Open the live preview, then capture a snapshot for the report.")
         self.proc: Optional[subprocess.Popen] = None
-        self.snapshot = parent.report_dir / f"webcam_{int(time.time())}.jpg"
+        self.snapshot = parent.report_dir / f"webcam_{int(time.time())}.png"
         self.image_label = tk.Label(self, bg=BG2, fg=MUTED, text="No snapshot yet",
                                     font=(FONT, 14))
         self.image_label.pack(fill="both", expand=True, padx=18, pady=8)
@@ -1080,7 +1080,23 @@ class WebcamTestWindow(TestWindow):
         self.status.configure(text="Capturing...")
         self.update_idletasks()
         ok = False
-        if which("ffmpeg"):
+        # fswebcam is small and writes PNG directly, which Tk can display
+        # without Pillow.  ffmpeg is the fallback if it is installed.
+        if which("fswebcam"):
+            for args in (
+                ["fswebcam", "-d", dev, "-r", "1280x720", "--no-banner", "--png", "9",
+                 str(self.snapshot)],
+                ["fswebcam", "-d", dev, "-r", "1280x720", "--no-banner", str(self.snapshot)],
+            ):
+                try:
+                    subprocess.run(args, timeout=15, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                    if self.snapshot.is_file() and self.snapshot.stat().st_size > 1000:
+                        ok = True
+                        break
+                except Exception:
+                    pass
+        if not ok and which("ffmpeg"):
             tries = [
                 ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
                  "-video_size", "1280x720", "-i", dev, "-frames:v", "1", "-y", str(self.snapshot)],
@@ -1089,21 +1105,13 @@ class WebcamTestWindow(TestWindow):
             ]
             for cmd in tries:
                 try:
-                    subprocess.run(cmd, timeout=12, stdout=subprocess.DEVNULL,
+                    subprocess.run(cmd, timeout=15, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
                     if self.snapshot.is_file() and self.snapshot.stat().st_size > 1000:
                         ok = True
                         break
                 except Exception:
                     pass
-        if not ok and which("fswebcam"):
-            try:
-                subprocess.run(["fswebcam", "-d", dev, "-r", "1280x720", "--no-banner",
-                                str(self.snapshot)], timeout=12,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                ok = self.snapshot.is_file()
-            except Exception:
-                pass
         if ok:
             try:
                 # Tk 8.6 reads JPEG on Linux if the image is valid; PNG is safer.

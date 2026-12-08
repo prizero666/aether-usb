@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags:
+      - "v*"
     paths:
       - "iso/**"
       - "app/**"
       - ".github/workflows/build-iso.yml"
-  tags:
-    - "v*"
 
 permissions:
   contents: write
