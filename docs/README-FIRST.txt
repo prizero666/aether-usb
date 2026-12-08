@@ -30,4 +30,7 @@
 WARNING: The Windows template erases the first internal disk.
 Back up important data before using it.
 
+Windows ISO: use a genuine Microsoft ISO only. No cracked/pirated copies.
+Activate with the laptop's BIOS OEM key when present (Aether reports it).
+
 ============================================================
