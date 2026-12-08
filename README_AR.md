@@ -156,7 +156,11 @@ powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
 4. التثبيت الأوتوماتيك:
    - يمسح أول قرص داخلي (مش الفلاشة).
    - يعمل EFI + MSR + Windows partitions.
-   - يثبت Windows 11 Pro (غيّر الاسم في `autounattend-win11.xml` لو نسختك مختلفة).
+   - يثبت Windows 11 Pro افتراضيًا. لو مفتاح الـ OEM بتاع اللابتوب Home، غيّر في `dist/aether_config.json`:
+     ```json
+     "windows_edition": "Windows 11 Home"
+     ```
+     و`make_usb.ps1` هيعدّل `autounattend` تلقائيًا.
    - يعمل Local Account: `PRIZERO` / `PZ_Intake_2026!` — **غيّر الباسورد بعد أول دخول**.
    - يغيّر اسم الجهاز لـ `PZ-<serial>` من الـ BIOS.
    - يضبط التوقيت على مصر ويوقف الـ hibernation.

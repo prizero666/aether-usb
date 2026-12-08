@@ -19,5 +19,6 @@
   "report_lang": "both",
   "windows_label": "Windows 11",
   "reboot_command": "systemctl reboot",
-  "notes": ""
+  "notes": "",
+  "windows_edition": "Windows 11 Pro"
 }

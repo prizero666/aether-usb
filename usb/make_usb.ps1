@@ -259,8 +259,15 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $target "ventoy\ventoy.json"), $ventoyJson, $utf8NoBom)
 Write-Ok "ventoy\ventoy.json"
 
-Copy-Item (Join-Path $PSScriptRoot "autounattend-win11.xml") (Join-Path $target "ventoy\autounattend-win11.xml") -Force
-Write-Ok "ventoy\autounattend-win11.xml"
+$edition = "Windows 11 Pro"
+try {
+    $cfg = Get-Content $configSource -Raw | ConvertFrom-Json
+    if ($cfg.windows_edition) { $edition = [string]$cfg.windows_edition }
+} catch {}
+$unattend = Get-Content (Join-Path $PSScriptRoot "autounattend-win11.xml") -Raw
+$unattend = $unattend.Replace("Windows 11 Pro", $edition)
+[System.IO.File]::WriteAllText((Join-Path $target "ventoy\autounattend-win11.xml"), $unattend, $utf8NoBom)
+Write-Ok "ventoy\autounattend-win11.xml  (edition: $edition)"
 
 $configSource = Join-Path $Root "dist\aether_config.json"
 if (-not (Test-Path $configSource)) {

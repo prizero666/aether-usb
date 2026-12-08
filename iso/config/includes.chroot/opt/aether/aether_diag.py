@@ -1779,14 +1779,9 @@ class AetherApp(tk.Tk):
             if res and res.get("ok"):
                 url = res.get("url") or res.get("report_url")
                 self.msg_q.put(("log", (f"Uploaded to store system{(' · ' + str(url)) if url else ''}", "ok")))
-                if url:
-                    # Rebuild the QR with the short server URL.
-                    self.cfg["qr_base_url"] = str(url)
-                    report["qr_url"] = str(url)
-                    try:
-                        write_reports(report, self.report_dir, self.cfg)
-                    except Exception:
-                        pass
+                # Keep the compact ?d= QR.  The full report URL is logged and
+                # stored in Supabase, but the QR must not expose the OEM key
+                # and must stay small enough to scan on a phone.
             else:
                 err = (res or {}).get("error", "unknown error")
                 self.msg_q.put(("log", (f"Upload failed (offline queue kept): {err}", "warn")))
