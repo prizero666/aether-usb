@@ -26,10 +26,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            live-build debootstrap squashfs-tools xorriso \
+            debootstrap squashfs-tools xorriso \
             isolinux syslinux syslinux-common syslinux-efi \
             grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed \
-            shim-signed mtools dosfstools
+            shim-signed mtools dosfstools debian-archive-keyring gnupg wget
+          # Ubuntu ships an old live-build that does not understand
+          # --bootloaders / grub-efi; install Debian bookworm's version.
+          wget -q http://deb.debian.org/debian/pool/main/l/live-build/live-build_20230502_all.deb
+          sudo dpkg -i live-build_20230502_all.deb
+          sudo apt-get install -y -f
 
       - name: Normalise line endings
         run: |
