@@ -34,6 +34,9 @@ jobs:
           # --bootloaders / grub-efi; install Debian bookworm's version.
           wget -q http://deb.debian.org/debian/pool/main/l/live-build/live-build_20230502_all.deb
           sudo dpkg -i live-build_20230502_all.deb
+          # Ubuntu's Debian keyring can be too old to verify bookworm.
+          wget -q http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2023.3+deb12u2_all.deb
+          sudo dpkg -i debian-archive-keyring_2023.3+deb12u2_all.deb
           sudo apt-get install -y -f
 
       - name: Normalise line endings
