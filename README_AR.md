@@ -7,11 +7,11 @@
 > **الملف الجاهز:** الـ ISO اتبنى بالفعل وموجود في:
 > `dist/Aether-Diagnostics.iso` (549 MB)
 >
-> رابط تحميل مباشر:
-> **https://github.com/prizero666/aether-usb/releases/download/v0.1.4/Aether-Diagnostics.iso**
+> رابط تحميل مباشر (آخر إصدار):
+> **https://github.com/prizero666/aether-usb/releases/latest/download/Aether-Diagnostics.iso**
 >
-> SHA256:
-> `a91da6a9101c49d3eec19640e4cd241ab30da9c311a4fdf775707adfdb514702`
+> ملف الـ SHA256 موجود جنبه:
+> **https://github.com/prizero666/aether-usb/releases/latest/download/Aether-Diagnostics.iso.sha256**
 >
 > الريبو: **https://github.com/prizero666/aether-usb**
 > الريبو حالياً Public عشان التحميل المباشر يشتغل؛ تقدر تخليه Private بعد ما تحمّل الـ ISO.
@@ -166,6 +166,18 @@ powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
    - يضبط التوقيت على مصر ويوقف الـ hibernation.
 
 > **تحذير:** الـ template بيمسح القرص. خد Backup لأي بيانات مهمة قبل ما تختاره.
+
+### نسخة Windows قانونية
+
+المشروع **مش بيوفر نسخ كراك**. استخدم:
+
+1. ISO رسمي من Microsoft:
+   **https://www.microsoft.com/software-download/windows11**
+2. فعّل بمفتاح **OEM** الموجود في BIOS اللابتوب — Aether بيستخرجه ويحطه في التقرير.
+3. لو الجهاز مالوش مفتاح، اشترِ ترخيص Windows 11 Home/Pro.
+4. Windows 11 بدون تفعيل ينفع للتجربة لكن فيه قيود (تخصيص، إشعارات).
+
+> لو مفتاح الـ OEM هو Home، غيّر `windows_edition` في `dist/aether_config.json` إلى `Windows 11 Home` قبل تجهيز الفلاشة.
 
 ---
 
