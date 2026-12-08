@@ -47,13 +47,13 @@ function Test-Admin {
 
 if (-not (Test-Admin)) {
     Write-Host "Elevating to Administrator..." -ForegroundColor Yellow
-    $args = @("-ExecutionPolicy", "Bypass", "-NoProfile", "-File", "`"$PSCommandPath`"")
+    $argList = @("-ExecutionPolicy", "Bypass", "-NoProfile", "-File", "`"$PSCommandPath`"")
     foreach ($k in $PSBoundParameters.Keys) {
         $v = $PSBoundParameters[$k]
-        if ($v -is [switch]) { if ($v) { $args += "-$k" } }
-        else { $args += @("-$k", "`"$v`"") }
+        if ($v -is [switch]) { if ($v) { $argList += "-$k" } }
+        else { $argList += @("-$k", "`"$v`"") }
     }
-    Start-Process -FilePath "powershell.exe" -ArgumentList $args -Verb RunAs
+    Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs
     exit
 }
 

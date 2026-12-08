@@ -4,7 +4,12 @@
 
 فلاشة واحدة بتبوّت على **BIOS القديم و UEFI**، بتشغّل نظام Linux خفيف أوتوماتيك، بتعمل فحص كامل للابتوب، بتطلع **QR** بالمواصفات، **تقرير HTML/JSON**، وبعد كده تقدر تنزّل **Windows** من نفس الفلاشة.
 
-> **ملاحظة مهمة:** الـ ISO نفسه مش ممكن يتولد على Windows. المشروع ده جاهز للبناء على GitHub Actions (مجاني) أو على Ubuntu/WSL. اتبع “طريقة البناء” تحت. أول ما الـ ISO يتولد، هتحطه في `dist/Aether-Diagnostics.iso` وتشغّل `usb/make_usb.ps1`.
+> **الملف الجاهز:** الـ ISO اتبنى بالفعل وموجود في `dist/Aether-Diagnostics.iso`، وكذلك في صفحة الإصدارات:
+> **https://github.com/prizero666/aether-usb/releases**
+> حمّل `Aether-Diagnostics.iso` من آخر Release، حطه في `dist/`، وبعدها شغّل `usb/make_usb.ps1`.
+> الريبو حالياً Public عشان التحميل المباشر يشتغل؛ تقدر تخليه Private بعد ما تحمّل الـ ISO.
+
+> **ملاحظة:** الـ ISO نفسه مش ممكن يتولد على Windows مباشرة. لو عايز تعيد البناء، استخدم GitHub Actions (مجاني) أو Ubuntu/WSL. اتبع “طريقة البناء” تحت.
 
 ---
 
