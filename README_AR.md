@@ -36,7 +36,7 @@
 
 ```
 USB (Ventoy)
-├── Aether-Diagnostics.iso          ← نظام الفحص
+├── Aether-Diagnostics_VTGRUB2.iso  ← نظام الفحص (`_VTGRUB2` = يفتح بـ GRUB2 mode)
 ├── Windows/
 │   └── Win11.iso                   ← ويندوز
 ├── ventoy/
@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
 
 1. نزّل Ventoy Windows zip من GitHub Releases.
 2. شغّل `Ventoy2Disk.exe` → اختار الفلاشة → **Install** (MBR).
-3. انسخ `Aether-Diagnostics.iso` إلى root الفلاشة.
+3. انسخ `Aether-Diagnostics.iso` إلى root الفلاشة وغيّر اسمه لـ `Aether-Diagnostics_VTGRUB2.iso`.
 4. اعمل فولدر `Windows` وانسخ فيه Windows ISO.
 5. اعمل فولدر `ventoy` وانسخ `ventoy.json` و`autounattend-win11.xml`.
 6. عدّل `__WINDOWS_ISO__` في `ventoy.json` لاسم ملف الويندوز.
@@ -263,7 +263,12 @@ python3 /opt/aether/aether_diag.py --demo --no-gui --out /tmp/aether-demo
 |---|---|
 | الفلاشة مش بتظهر في البوت | عطّل **Fast Boot** و**Secure Boot** من الـ BIOS، وجرب منفذ USB 2.0. |
 | Ventoy بيقول Secure Boot | من قائمة Ventoy اختار **Enroll key** → **Continue** → أعد التشغيل. |
-| الشاشة سوداء بعد البوت | جرّب من قائمة Ventoy: **Boot in grub2 mode** أو **wimboot mode**. |
+| بيقف على شاشة Debian الصفرا (زي Dell Latitude 7410) | الفلاشة الجديدة بتفتح Aether بـ GRUB2 mode لوحدها (اسم الملف فيه `_VTGRUB2`). فلاشة قديمة: في قائمة Ventoy دوس **Ctrl+R** وبعدين Enter. |
+| الشاشة سوداء بعد سطور التشغيل | استنى 3 دقايق واقفل الجهاز، وحط الفلاشة في ويندوز: فولدر `aether-logs` فيه سجل التشغيل — ابعته. وللتجربة: في الشاشة الصفرا دوس `e`، وفي سطر `linux` بدّل `quiet` بـ `nomodeset`، و F10. |
+| السكربت قفل بعد ERASE وما نسخش الملفات | Ventoy اتثبّت خلاص — ماتشغلش السكربت تاني. انسخ بإيدك: `Aether-Diagnostics_VTGRUB2.iso` و `aether_config.json` على الفلاشة نفسها، و فولدر `Windows\` فيه ملف الويندوز، و فولدر `ventoy\` فيه `ventoy.json` و `autounattend-win11.xml` (وبدّل `__WINDOWS_ISO__` باسم ملف الويندوز). |
+| ظهر درايف صغير اسمه VTOYEFI | عادي — جزء Ventoy للبوت. ماتلمسوش؛ الشغل كله على درايف Ventoy. |
+| ظهرت قائمة «Boot with autounattend» | إنت جوه ملف الويندوز مش Aether. **Boot with** بيمسح الهارد ويسطّب ويندوز لوحده. ارجع واختار Aether. |
+| Dell: SATA Operation = RAID On | سيبه زي ما هو. لو غيّرته لـ AHCI للتجربة، رجّعه RAID On قبل ما تبوّت الويندوز (وإلا شاشة زرقا). |
 | Wi-Fi مش شغال | بعض الكروت محتاجة firmware غير متوفر. استخدم كابل Ethernet أو موبايل Hotspot. |
 | الكاميرا مش بتظهر | جرّب “Capture snapshot” بدل المعاينة. بعض الكاميرات بتشتغل على `/dev/video1`. |
 | الصوت مش شغال | اتأكد إن مفتاح Mute/GI off، وجرب “Play test tone”. |

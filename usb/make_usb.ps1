@@ -47,7 +47,8 @@ function Test-Admin {
 
 if (-not (Test-Admin)) {
     Write-Host "Elevating to Administrator..." -ForegroundColor Yellow
-    $argList = @("-ExecutionPolicy", "Bypass", "-NoProfile", "-File", "`"$PSCommandPath`"")
+    # -NoExit: the elevated window stays open, so an error is never lost.
+    $argList = @("-NoExit", "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", "`"$PSCommandPath`"")
     foreach ($k in $PSBoundParameters.Keys) {
         $v = $PSBoundParameters[$k]
         if ($v -is [switch]) { if ($v) { $argList += "-$k" } }
@@ -214,26 +215,56 @@ try {
 
 # ---------------------------------------------------------------- find new volume
 Write-Step "Waiting for the Ventoy data partition"
+# Windows can take a minute to mount the new exFAT partition and give it a
+# letter.  Look it up by disk number (not only by label) and assign a letter
+# ourselves if Windows does not.  Nothing here may throw: a throw closes the
+# window before the files are copied.
+function Find-VentoyVolume([int]$Disk) {
+    try {
+        $v = Get-Volume -ErrorAction SilentlyContinue |
+             Where-Object { $_.FileSystemLabel -eq "Ventoy" -and $_.DriveLetter } | Select-Object -First 1
+        if ($v) { return $v }
+        $p = Get-Partition -DiskNumber $Disk -ErrorAction SilentlyContinue |
+             Where-Object { $_.Size -gt 4GB } | Sort-Object Size -Descending | Select-Object -First 1
+        if ($p -and $p.DriveLetter) { return (Get-Volume -DriveLetter $p.DriveLetter -ErrorAction SilentlyContinue) }
+    } catch {}
+    return $null
+}
 $vol = $null
-for ($i = 0; $i -lt 30; $i++) {
-    $vol = Get-Volume | Where-Object { $_.FileSystemLabel -eq "Ventoy" -and $_.DriveLetter } | Select-Object -First 1
+for ($i = 0; $i -lt 90 -and -not $vol; $i++) {
+    $vol = Find-VentoyVolume $targetDisk.Number
     if ($vol) { break }
+    if ($i % 10 -eq 0) {
+        Write-Host "  waiting for Windows to mount the USB... ($i s)" -ForegroundColor Gray
+        try { Update-HostStorageCache -ErrorAction SilentlyContinue } catch {}
+    }
+    if ($i -eq 20) {
+        # Give the big partition a letter ourselves.
+        try {
+            $part = Get-Partition -DiskNumber $targetDisk.Number -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Size -gt 4GB } | Sort-Object Size -Descending | Select-Object -First 1
+            if ($part -and -not $part.DriveLetter) {
+                $letter = (68..90 | ForEach-Object { [char]$_ } | Where-Object { -not (Test-Path "$($_):") } | Select-Object -First 1)
+                if ($letter) {
+                    Set-Partition -DiskNumber $targetDisk.Number -PartitionNumber $part.PartitionNumber -NewDriveLetter $letter -ErrorAction SilentlyContinue
+                    Write-Host "  assigned drive letter $($letter):" -ForegroundColor Gray
+                }
+            }
+        } catch { Write-Warn2 "Could not assign a drive letter: $($_.Exception.Message)" }
+    }
     Start-Sleep -Seconds 1
 }
 if (-not $vol) {
-    # Try to assign a letter to the largest partition on that disk.
-    $part = Get-Partition -DiskNumber $targetDisk.Number |
-            Where-Object { $_.Type -in @("Basic", "IFS") -and $_.Size -gt 4GB } |
-            Sort-Object Size -Descending | Select-Object -First 1
-    if ($part -and -not $part.DriveLetter) {
-        $letter = (68..90 | ForEach-Object { [char]$_ } | Where-Object { -not (Test-Path "$($_):") } | Select-Object -First 1)
-        if ($letter) { Set-Partition -DiskNumber $targetDisk.Number -PartitionNumber $part.PartitionNumber -NewDriveLetter $letter }
-    }
-    Start-Sleep -Seconds 2
-    $vol = Get-Volume | Where-Object { $_.FileSystemLabel -eq "Ventoy" -and $_.DriveLetter } | Select-Object -First 1
-}
-if (-not $vol) {
-    Write-Bad "Could not find the Ventoy volume. Open Explorer, note its drive letter, and copy the files manually."
+    Write-Bad "Could not find the Ventoy volume. Ventoy IS installed - copy the files by hand:"
+    Write-Host @"
+  Open This PC -> the drive named Ventoy (NOT the small VTOYEFI one), then copy:
+    <USB>\Aether-Diagnostics_VTGRUB2.iso   (from dist\Aether-Diagnostics.iso - rename it)
+    <USB>\aether_config.json               (from dist\ or app\)
+    <USB>\Windows\<your Windows .iso>
+    <USB>\ventoy\ventoy.json  and  <USB>\ventoy\autounattend-win11.xml  (from usb\)
+  Then open <USB>\ventoy\ventoy.json in Notepad and replace __WINDOWS_ISO__
+  with the exact Windows ISO file name. Do NOT run this script again (it erases the USB).
+"@ -ForegroundColor Gray
     exit 1
 }
 $target = "$($vol.DriveLetter):"
@@ -242,8 +273,13 @@ Write-Ok "Ventoy volume: $target"
 # ---------------------------------------------------------------- copy payload
 Write-Step "Copying Aether + Windows + configuration"
 New-Item -ItemType Directory -Force -Path (Join-Path $target "Windows"), (Join-Path $target "ventoy") | Out-Null
-Copy-Item $AetherIso (Join-Path $target "Aether-Diagnostics.iso") -Force
-Write-Ok "Aether-Diagnostics.iso"
+# "_VTGRUB2" in the name makes Ventoy boot it in GRUB2 mode by default: the
+# normal mode hangs on some Dell laptops (Latitude 7410) right after the
+# Debian menu.  Remove a copy with the old name so the menu has one entry.
+$aetherName = "Aether-Diagnostics_VTGRUB2.iso"
+Remove-Item (Join-Path $target "Aether-Diagnostics.iso") -Force -ErrorAction SilentlyContinue
+Copy-Item $AetherIso (Join-Path $target $aetherName) -Force
+Write-Ok $aetherName
 
 $winName = ""
 if (-not $WithoutWindows) {
@@ -259,6 +295,11 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $target "ventoy\ventoy.json"), $ventoyJson, $utf8NoBom)
 Write-Ok "ventoy\ventoy.json"
 
+$configSource = Join-Path $Root "dist\aether_config.json"
+if (-not (Test-Path $configSource)) {
+    $configSource = Join-Path $Root "app\aether_config.json"
+}
+
 $edition = "Windows 11 Pro"
 try {
     $cfg = Get-Content $configSource -Raw | ConvertFrom-Json
@@ -269,10 +310,6 @@ $unattend = $unattend.Replace("Windows 11 Pro", $edition)
 [System.IO.File]::WriteAllText((Join-Path $target "ventoy\autounattend-win11.xml"), $unattend, $utf8NoBom)
 Write-Ok "ventoy\autounattend-win11.xml  (edition: $edition)"
 
-$configSource = Join-Path $Root "dist\aether_config.json"
-if (-not (Test-Path $configSource)) {
-    $configSource = Join-Path $Root "app\aether_config.json"
-}
 Copy-Item $configSource (Join-Path $target "aether_config.json") -Force
 Write-Ok "aether_config.json  (source: $configSource)"
 

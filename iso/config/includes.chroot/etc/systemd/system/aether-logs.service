@@ -1,0 +1,10 @@
+[Unit]
+Description=Copy Aether boot logs to the USB (black-screen diagnosis)
+After=aether-data.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/aether-collect-logs
+
+[Install]
+WantedBy=multi-user.target
