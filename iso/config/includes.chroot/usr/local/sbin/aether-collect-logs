@@ -1,0 +1,40 @@
+#!/bin/bash
+# Copy boot/X/app logs to the USB so a black screen can be diagnosed from
+# Windows: <USB>\aether-logs\<boot time>\.  "once" = copy now; default = copy
+# every 30 s for the first 5 minutes after boot (works even if the screen is dead).
+set -u
+STAMP="$(date -d "$(uptime -s)" +%Y%m%d-%H%M 2>/dev/null || date +%Y%m%d)"
+
+pick_dir() {
+  if mountpoint -q /mnt/aether-data 2>/dev/null && touch /mnt/aether-data/.w 2>/dev/null; then
+    rm -f /mnt/aether-data/.w; echo /mnt/aether-data; return
+  fi
+  # GRUB2/findiso boots keep the USB partition here (read-only); try rw.
+  for m in /run/live/findiso /run/live/medium; do
+    if mountpoint -q "$m" 2>/dev/null; then
+      mount -o remount,rw "$m" 2>/dev/null || true
+      if touch "$m/.w" 2>/dev/null; then rm -f "$m/.w"; echo "$m"; return; fi
+    fi
+  done
+  echo /root/Aether_Reports
+}
+
+copy_once() {
+  local base dir
+  base="$(pick_dir)"
+  dir="$base/aether-logs/$STAMP"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  journalctl -b --no-pager >"$dir/journal.txt" 2>&1 || true
+  journalctl -b -p err --no-pager >"$dir/errors.txt" 2>&1 || true
+  dmesg >"$dir/dmesg.txt" 2>&1 || true
+  cat /proc/cmdline >"$dir/cmdline.txt" 2>/dev/null || true
+  lspci -nnk >"$dir/lspci.txt" 2>&1 || true
+  for f in /var/log/Xorg.0.log /root/.local/share/xorg/Xorg.0.log /tmp/startx.log /tmp/aether-ui.log; do
+    [ -f "$f" ] && cp -f "$f" "$dir/$(basename "$f")" 2>/dev/null
+  done
+  sync
+}
+
+if [ "${1:-}" = "once" ]; then copy_once; exit 0; fi
+for _ in $(seq 1 10); do sleep 30; copy_once; done
+exit 0

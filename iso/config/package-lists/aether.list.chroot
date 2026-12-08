@@ -3,6 +3,13 @@ python3-tk
 python3-pil
 python3-pil.imagetk
 xserver-xorg-core
+xserver-xorg
+xserver-xorg-input-all
+xserver-xorg-video-all
+xserver-xorg-video-intel
+x11-xkb-utils
+xkb-data
+xfonts-base
 xserver-xorg-input-libinput
 xserver-xorg-input-synaptics
 xserver-xorg-video-vesa
