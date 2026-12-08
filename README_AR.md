@@ -181,6 +181,25 @@ powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
 
 ### ب) ربط كامل مع المتجر (موصى به)
 
+**الـ API جاهز ومتشغل بالفعل على Supabase:**
+
+```
+https://pywvftetgvxrkwokuckg.supabase.co/functions/v1/aether-intake
+```
+
+- التقرير بيتخزن في جدول `aether_intakes` داخل مشروع `prizero-ai-os`.
+- لو السيريال موجود في `inventory_units`، الـ API بيربط التقرير بالوحدة تلقائيًا.
+- لوحة متابعة سريعة:
+
+```
+https://pywvftetgvxrkwokuckg.supabase.co/functions/v1/aether-intake?view=1&token=YOUR_TOKEN
+```
+
+- التوكن موجود في `dist/aether_config.json` (مش مرفوع على GitHub العام).
+- `make_usb.ps1` بينسخ `dist/aether_config.json` للفلاشة تلقائيًا.
+
+> لو عايز تربط بـ PHP على موقعك بدل Supabase، الكود موجود في `server/` وبرضه شغال.
+
 1. ارفع `server/intake.php` و`server/intake_view.php` على موقعك (مثلًا `https://prizero.net/aether/`).
 2. افتح phpMyAdmin ونفّذ `server/schema.sql` (بيعمل جدول `aether_intakes` فقط، مش بيلمس أي جدول تاني).
 3. عدّل في `intake.php`:

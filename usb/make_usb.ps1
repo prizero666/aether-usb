@@ -262,8 +262,12 @@ Write-Ok "ventoy\ventoy.json"
 Copy-Item (Join-Path $PSScriptRoot "autounattend-win11.xml") (Join-Path $target "ventoy\autounattend-win11.xml") -Force
 Write-Ok "ventoy\autounattend-win11.xml"
 
-Copy-Item (Join-Path $Root "app\aether_config.json") (Join-Path $target "aether_config.json") -Force
-Write-Ok "aether_config.json  (edit this to connect to your system)"
+$configSource = Join-Path $Root "dist\aether_config.json"
+if (-not (Test-Path $configSource)) {
+    $configSource = Join-Path $Root "app\aether_config.json"
+}
+Copy-Item $configSource (Join-Path $target "aether_config.json") -Force
+Write-Ok "aether_config.json  (source: $configSource)"
 
 $readme = Join-Path $Root "docs\README-FIRST.txt"
 if (Test-Path $readme) {

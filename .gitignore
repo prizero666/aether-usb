@@ -3,6 +3,7 @@ __pycache__/
 demo_reports/
 dist/*.iso
 dist/*.zip
+dist/aether_config.json
 iso/*.iso
 iso/*.iso.sha256
 iso/.build/
