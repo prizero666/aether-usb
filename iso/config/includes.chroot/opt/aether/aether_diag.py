@@ -40,6 +40,7 @@ import os
 import queue
 import re
 import shutil
+import tempfile
 import subprocess
 import sys
 import threading
@@ -1685,7 +1686,10 @@ class AetherApp(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Intake summary")
         win.configure(bg=BG)
-        win.geometry("980x720")
+        # Fit the screen (1366x768 / 1280x800 laptops were clipping the QR and the buttons).
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        ww, wh = min(1100, sw - 20), min(760, sh - 40)
+        win.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
         win.transient(self)
         win.attributes("-topmost", True)
         win.grab_set()
@@ -1701,6 +1705,8 @@ class AetherApp(tk.Tk):
 
         body = ttk.Frame(win, padding=18)
         body.pack(fill="both", expand=True)
+        right = ttk.Frame(body)
+        right.pack(side="right", fill="y", padx=(18, 0))
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True)
         info = [
@@ -1732,11 +1738,18 @@ class AetherApp(tk.Tk):
         ttk.Button(left, text="Save notes & regenerate", style="Skip.TButton",
                    command=self._save_notes).pack(anchor="w", pady=6)
 
-        right = ttk.Frame(body)
-        right.pack(side="right", fill="y", padx=(18, 0))
         try:
-            img = tk.PhotoImage(file=str(self.report_files["qr"]))
-            # PhotoImage may not scale; show as-is (QR is ~ (n+8)*10 px).
+            # Redraw the QR so it fits the window height with whole-pixel modules
+            # (a clipped or blurred QR cannot be scanned by the phone).
+            qr_payload = (rep.get("qr") or {}).get("payload") or ""
+            qr_file = Path(str(self.report_files["qr"]))
+            if qr_payload:
+                matrix, _v = aqr.make_qr(qr_payload, ecc=str(self.cfg.get("qr_ecc", "M")).upper())
+                room = max(200, min(440, wh - 300))
+                scale = max(2, room // (len(matrix) + 8))
+                qr_file = Path(tempfile.gettempdir()) / "aether_summary_qr.png"
+                aqr.save_png(str(qr_file), matrix, scale=scale, border=4)
+            img = tk.PhotoImage(file=str(qr_file))
             self.qr_image = img
             tk.Label(right, image=img, bg="white").pack()
         except Exception:
