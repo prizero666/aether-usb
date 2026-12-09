@@ -28,7 +28,8 @@ param(
     [string]$AetherIsoUrl = "",
     [int]$DiskNumber = -1,
     [switch]$WithoutWindows,
-    [switch]$NoConfirm
+    [switch]$NoConfirm,
+    [switch]$CopyOnly   # Ventoy is already on the USB: copy the files only, erase nothing
 )
 
 $ErrorActionPreference = "Stop"
@@ -120,6 +121,7 @@ if (-not $WithoutWindows) {
     Write-Ok "Windows: $WindowsIso  ($([math]::Round($winItem.Length/1GB,2)) GB)"
 }
 
+if (-not $CopyOnly) {
 # ---------------------------------------------------------------- Ventoy
 Write-Step "Preparing Ventoy"
 $ventoyExe = Get-ChildItem $Temp -Recurse -Filter "Ventoy2Disk.exe" -ErrorAction SilentlyContinue |
@@ -193,7 +195,9 @@ try {
     # Secure Boot on (most Dell/HP/Lenovo).  First boot then asks to "Enroll key" once.
     $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$($targetDisk.Number)", "/S")
     Write-Host "  Running: Ventoy2Disk.exe $($vArgs -join ' ')" -ForegroundColor Gray
-    $p = Start-Process -FilePath $ventoyExe.FullName -ArgumentList $vArgs -WorkingDirectory $work -Wait -PassThru -NoNewWindow
+    # Own (hidden) window: run in our console, Ventoy2Disk closed the console and the
+    # script died before copying anything (seen on 9/12: empty Ventoy USB).
+    $p = Start-Process -FilePath $ventoyExe.FullName -ArgumentList $vArgs -WorkingDirectory $work -Wait -PassThru -WindowStyle Hidden
     Start-Sleep -Seconds 2
     $done = Join-Path $work "cli_done.txt"
     if (Test-Path $done) {
@@ -216,6 +220,14 @@ try {
 }
 
 # ---------------------------------------------------------------- find new volume
+} else {
+    Write-Step "Copy only: looking for the Ventoy USB (nothing will be erased)"
+    $v0 = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.FileSystemLabel -eq "Ventoy" -and $_.DriveLetter } | Select-Object -First 1
+    if (-not $v0) { Write-Bad "No drive named Ventoy found. Plug the Ventoy USB and run again."; exit 1 }
+    $targetDisk = Get-Disk -Number (Get-Partition -DriveLetter $v0.DriveLetter).DiskNumber
+    Write-Ok "Ventoy USB: $($v0.DriveLetter): (disk $($targetDisk.Number))"
+}
+
 Write-Step "Waiting for the Ventoy data partition"
 # Windows can take a minute to mount the new exFAT partition and give it a
 # letter.  Look it up by disk number (not only by label) and assign a letter
