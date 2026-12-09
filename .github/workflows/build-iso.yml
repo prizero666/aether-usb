@@ -42,10 +42,10 @@ jobs:
       - name: Normalise line endings
         run: |
           find . -type f \( -name '*.sh' -o -name '*.list.chroot' \
-            -o -name '*.conf' -o -name '*.hook.chroot' -o -name '*.cfg' \) \
+            -o -name '*.conf' -o -name '*.hook.chroot' -o -name '*.hook.binary' -o -name '*.cfg' \) \
             -exec sed -i 's/\r$//' {} +
           chmod +x iso/build.sh
-          chmod +x iso/config/hooks/live/*.hook.chroot || true
+          chmod +x iso/config/hooks/live/*.hook.* || true
           chmod +x iso/config/includes.chroot/usr/local/sbin/* || true
 
       - name: Build ISO

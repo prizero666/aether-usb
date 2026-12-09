@@ -16,7 +16,7 @@ cd "$(dirname "$0")"
 
 # Windows checkouts can carry CRLF; live-build and apt hate it.
 find . -type f \( -name '*.sh' -o -name '*.list.chroot' -o -name '*.conf' \
-     -o -name '*.hook.chroot' -o -name '*.cfg' -o -name '*.json' \) \
+     -o -name '*.hook.chroot' -o -name '*.hook.binary' -o -name '*.cfg' -o -name '*.json' \) \
      -exec sed -i 's/\r$//' {} + 2>/dev/null || true
 
 export DEBIAN_FRONTEND=noninteractive
@@ -48,7 +48,7 @@ lb config \
   --firmware-binary false
 
 # live-build does not keep executable bits from Windows checkouts.
-chmod +x config/hooks/live/*.hook.chroot 2>/dev/null || true
+chmod +x config/hooks/live/*.hook.* 2>/dev/null || true
 chmod +x config/includes.chroot/usr/local/sbin/* 2>/dev/null || true
 
 lb build
