@@ -186,17 +186,19 @@
             <DisplayName>PRIZERO</DisplayName>
             <Group>Administrators</Group>
             <Password>
-              <Value>PZ_Intake_2026!</Value>
+              <Value></Value>
               <PlainText>true</PlainText>
             </Password>
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
 
+      <!-- No password: the laptop goes to the customer, who sets their own.
+           Windows signs in to a passwordless account by itself. -->
       <AutoLogon>
         <Username>PRIZERO</Username>
         <Password>
-          <Value>PZ_Intake_2026!</Value>
+          <Value></Value>
           <PlainText>true</PlainText>
         </Password>
         <Enabled>true</Enabled>

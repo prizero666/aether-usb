@@ -164,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File .\make_usb.ps1 `
      "windows_edition": "Windows 11 Home"
      ```
      و`make_usb.ps1` هيعدّل `autounattend` تلقائيًا.
-   - يعمل Local Account: `PRIZERO` / `PZ_Intake_2026!` — **غيّر الباسورد بعد أول دخول**.
+   - يعمل Local Account اسمه `PRIZERO` **من غير باسورد** (الجهاز بيروح للعميل، وهو يحط الباسورد بتاعه).
    - يغيّر اسم الجهاز لـ `PZ-<serial>` من الـ BIOS.
    - يضبط التوقيت على مصر ويوقف الـ hibernation.
 

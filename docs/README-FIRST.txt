@@ -24,8 +24,7 @@
 
 5. WINDOWS DEFAULT LOGIN (auto-install)
    User:     PRIZERO
-   Password: PZ_Intake_2026!
-   CHANGE IT after the first login.
+   Password: (none) - the customer sets their own.
 
 WARNING: The Windows template erases the first internal disk.
 Back up important data before using it.
