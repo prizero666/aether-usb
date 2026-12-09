@@ -1414,10 +1414,12 @@ class RadioTestWindow(TestWindow):
 
     TITLE = ""
     WHAT = ""
+    HINT = ""
+    EMPTY = ""
 
     def __init__(self, parent: "AetherApp"):
         super().__init__(parent, f"{self.TITLE} Test", "860x620")
-        self.header(f"{self.TITLE.upper()} TEST", f"Looking for nearby {self.WHAT}. "
+        self.header(f"{self.TITLE.upper()} TEST", self.HINT or f"Looking for nearby {self.WHAT}. "
                     "Turn on a phone's hotspot / Bluetooth nearby if the list stays empty.")
         self.banner = tk.Label(self, text="Checking...", bg=BG, fg=YELLOW,
                                font=(FONT, 22, "bold"), anchor="w")
@@ -1468,10 +1470,10 @@ class RadioTestWindow(TestWindow):
             self.sub.configure(text=detail or "The card is missing, disabled in BIOS, or has no driver. Press FAIL.")
         elif items:
             self.banner.configure(text=f"✓  {self.TITLE.upper()} WORKS — {len(items)} found", fg=GREEN)
-            self.sub.configure(text=f"Card: {card}.  Press PASS.")
+            self.sub.configure(text=f"{card}.  Press PASS.")
         else:
             self.banner.configure(text=f"?  CARD FOUND, NOTHING NEARBY", fg=YELLOW)
-            self.sub.configure(text=f"Card: {card}. Turn on a phone's {self.WHAT[:-1] if self.WHAT.endswith('s') else self.WHAT} "
+            self.sub.configure(text=self.EMPTY or f"Card: {card}. Turn on a phone's hotspot / Bluetooth "
                                     "and press Scan again.")
             self.listbox.insert("end", "  (nothing found yet)")
         bb(f"{self.TITLE.lower()}_scan", card=card, found=len(items), detail=detail[:1500])
@@ -1486,7 +1488,7 @@ class WifiTestWindow(RadioTestWindow):
         ifaces = re.findall(r"Interface\s+(\S+)", run_cmd(["iw", "dev"], timeout=5))
         if not ifaces:
             return None, [], run_cmd(["rfkill", "list"], timeout=5)
-        card = ", ".join(ifaces)
+        card = "Wi-Fi card " + ", ".join(ifaces)
         nets: Dict[str, int] = {}
         status = ""
         if which("nmcli"):
@@ -1539,72 +1541,65 @@ class BluetoothTestWindow(RadioTestWindow):
                     name = f"(no name) {mm.group(1)}"
                 items.append(name)
         items.sort(key=lambda n: n.startswith("(no name)"))
-        return f"controller {m.group(1)}", items, show
+        return f"Bluetooth card {m.group(1)}", items, show
 
 
-class USBTestWindow(TestWindow):
-    def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "USB Test", "900x640")
-        self.header("USB TEST", "Plug a USB stick into each port. The R/W test only writes to removable mounts.")
-        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
-                            font=("DejaVu Sans Mono", 10))
-        self.text.pack(fill="both", expand=True, padx=18, pady=8)
-        row = ttk.Frame(self, padding=(18, 4))
-        row.pack(fill="x")
-        ttk.Button(row, text="List USB devices", style="Action.TButton",
-                   command=self.list_devices).pack(side="left", padx=4)
-        ttk.Button(row, text="List removable mounts", style="Action.TButton",
-                   command=self.list_mounts).pack(side="left", padx=4)
-        ttk.Button(row, text="R/W test", style="Action.TButton",
-                   command=self.rw_test).pack(side="left", padx=4)
-        self.footer()
+class USBTestWindow(RadioTestWindow):
+    """Lists what is plugged into the USB ports by name (like Windows) and
+    read/write-tests any plugged stick.  Field test 9/12: the raw lsusb
+    output needed explaining."""
 
-    def log(self, msg: str) -> None:
-        self.text.insert("end", msg + "\n")
-        self.text.see("end")
+    TITLE = "USB"
+    WHAT = "USB devices"
+    HINT = "Plug a USB mouse or stick into EACH port, one at a time, and press Scan again after each."
+    EMPTY = "Nothing plugged in except this test stick. Plug a mouse or stick and press Scan again."
 
-    def list_devices(self) -> None:
-        self.log("--- lsusb ---")
-        self.log(run_cmd(["lsusb"]) if which("lsusb") else "lsusb not found")
+    SKIP = re.compile(r"root hub|Linux Foundation|Bluetooth|Fingerprint|Webcam|Camera|IR Camera|"
+                      r"Integrated|Card Reader|Smart ?Card|ControlVault|WWAN|Touchscreen", re.I)
 
-    def list_mounts(self) -> None:
-        self.log("\n--- removable block devices ---")
-        self.log(run_cmd(["lsblk", "-o", "NAME,RM,RO,TYPE,SIZE,TRAN,MOUNTPOINT"]))
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
+        raw = run_cmd(["lsusb"], timeout=8) if which("lsusb") else ""
+        if not raw.strip():
+            return None, [], "lsusb returned nothing (no USB controller)"
+        items = []
+        for line in raw.splitlines():
+            m = re.match(r"Bus (\d+) Device \d+: ID ([0-9a-f:]+)\s*(.*)", line.strip())
+            if not m:
+                continue
+            name = m.group(3).strip() or f"device {m.group(2)}"
+            if self.SKIP.search(name):
+                continue  # built-in parts, not something plugged into a port
+            items.append(f"{name}   (bus {int(m.group(1))})")
+        rw = self._rw()
+        items += rw
+        hubs = len(re.findall(r"root hub", raw))
+        return f"{hubs} USB controller hubs", items, raw
 
-    def rw_test(self) -> None:
-        self.log("\n--- R/W test on removable mounts ---")
+    def _rw(self) -> List[str]:
         data = hw.run_json(["lsblk", "-J", "-o", "NAME,RM,RO,TYPE,MOUNTPOINT,LABEL"], timeout=10)
+        out: List[str] = []
         if not isinstance(data, dict):
-            self.log("Could not read lsblk JSON.")
-            return
-        mounts: List[Tuple[str, str]] = []
+            return out
 
         def walk(node: dict) -> None:
-            if node.get("type") == "part":
-                rm = node.get("rm")
-                ro = node.get("ro")
-                mp = node.get("mountpoint")
-                if rm in (True, 1, "1") and ro not in (True, 1, "1") and mp:
-                    mounts.append((node.get("name", "?"), mp))
-            for child in node.get("children", []) or []:
-                walk(child)
-
+            mp = node.get("mountpoint")
+            if node.get("type") == "part" and node.get("rm") in (True, 1, "1") \
+                    and node.get("ro") not in (True, 1, "1") and mp and not mp.startswith(("/mnt/aether-data", "/run/live")):
+                try:
+                    f = Path(mp) / ".aether_usb_rw_test.tmp"
+                    blob = b"AETHER_TEST_" + os.urandom(4096 - 12)
+                    f.write_bytes(blob)
+                    ok = f.read_bytes() == blob
+                    f.unlink()
+                    out.append(f"{'✓' if ok else '✕'} read/write test on {node.get('label') or node.get('name')}: "
+                               f"{'OK' if ok else 'FAILED'}")
+                except Exception as e:
+                    out.append(f"✕ read/write test on {node.get('name')}: {e}")
+            for c in node.get("children", []) or []:
+                walk(c)
         for n in data.get("blockdevices", []) or []:
             walk(n)
-        if not mounts:
-            self.log("No writable removable partition is mounted. Plug a USB stick and retry.")
-            return
-        for name, mp in mounts:
-            self.log(f"\n* {name} @ {mp}")
-            try:
-                f = Path(mp) / ".aether_usb_rw_test.tmp"
-                blob = b"AETHER_TEST_" + os.urandom(4096 - 12)
-                f.write_bytes(blob)
-                ok = f.read_bytes()[:8] == b"AETHER_T"
-                f.unlink(missing_ok=True)
-                self.log(f"  - R/W: {'OK' if ok else 'FAIL'}")
-            except Exception as e:
-                self.log(f"  - R/W error: {e}")
+        return out
 
 
 class BatteryTestWindow(TestWindow):
@@ -1614,9 +1609,16 @@ class BatteryTestWindow(TestWindow):
         bat = parent.specs.get("battery", {}) or {}
         health = bat.get("health_percent")
         min_h = int(parent.cfg.get("min_battery_health", 70))
+        one = (bat.get("batteries") or [{}])[0]
+        full, design, cyc = one.get("full_wh"), one.get("design_wh"), one.get("cycle_count")
+        calc = (f"Full charge now {full} Wh ÷ design {design} Wh × 100 = {health}%"
+                if full and design and health is not None else "Capacity not reported by the battery")
         lines = [
             f"Health: {health if health is not None else 'N/A'}%",
-            f"Status: {bat.get('summary', 'N/A')}",
+            calc,
+            f"Charge cycles: {cyc}" if cyc else "Charge cycles: not reported by this battery (common on Dell/HP)",
+            f"Charge now: {one.get('charge_percent')}%  ·  {one.get('status') or ''}".rstrip(" ·"),
+            f"Battery: {' '.join(x for x in (one.get('manufacturer'), one.get('model')) if x) or 'N/A'}",
             f"AC adapter: {'Connected' if bat.get('ac_online') else 'Not detected' if bat.get('ac_online') is False else 'Unknown'}",
             "",
             "A healthy used laptop should normally be >= 70%.",

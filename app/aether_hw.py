@@ -665,7 +665,9 @@ def battery_info() -> Dict[str, Any]:
     bits = []
     if health is not None:
         bits.append(f"{health}% health")
-    if b.get("cycle_count") is not None:
+    # Many Dell/HP batteries report cycle_count 0 to Linux; 0 cycles on a worn
+    # battery is "not reported", not "new" (field test 9/12, 7410 at 44%).
+    if b.get("cycle_count"):
         bits.append(f'{b["cycle_count"]} cycles')
     if b.get("design_wh"):
         bits.append(f'{b.get("full_wh") or 0:.1f}/{b["design_wh"]:.1f} Wh')
