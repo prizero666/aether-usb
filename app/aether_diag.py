@@ -1405,95 +1405,141 @@ class WebcamTestWindow(TestWindow):
 # Wi-Fi / Bluetooth / USB
 # ---------------------------------------------------------------------------
 
-class WifiTestWindow(TestWindow):
+class RadioTestWindow(TestWindow):
+    """Shared layout for Wi-Fi and Bluetooth: one big YES / NO line and a
+    plain list of what was found, like the Windows panel.  The scan starts
+    by itself; raw command output goes to the black box, not the screen.
+    Field test 9/12: the technician could not tell from the raw bluetoothctl
+    and nmcli output whether the card worked."""
+
+    TITLE = ""
+    WHAT = ""
+
     def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Wi-Fi Test", "860x620")
-        self.header("WI-FI TEST", "Scan for networks, then ping the internet if a network is connected.")
-        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
-                            font=("DejaVu Sans Mono", 10), wrap="none")
-        self.text.pack(fill="both", expand=True, padx=18, pady=8)
+        super().__init__(parent, f"{self.TITLE} Test", "860x620")
+        self.header(f"{self.TITLE.upper()} TEST", f"Looking for nearby {self.WHAT}. "
+                    "Turn on a phone's hotspot / Bluetooth nearby if the list stays empty.")
+        self.banner = tk.Label(self, text="Checking...", bg=BG, fg=YELLOW,
+                               font=(FONT, 22, "bold"), anchor="w")
+        self.banner.pack(fill="x", padx=18, pady=(6, 0))
+        self.sub = ttk.Label(self, text="", style="Muted.TLabel")
+        self.sub.pack(anchor="w", padx=18)
+        self.listbox = tk.Listbox(self, bg=BG2, fg=TEXT, font=(FONT, 13), relief="flat",
+                                  highlightthickness=0, activestyle="none")
+        self.listbox.pack(fill="both", expand=True, padx=18, pady=8)
         row = ttk.Frame(self, padding=(18, 4))
         row.pack(fill="x")
-        ttk.Button(row, text="Scan networks", style="Action.TButton",
-                   command=self.scan).pack(side="left", padx=4)
-        ttk.Button(row, text="Ping 1.1.1.1", style="Action.TButton",
-                   command=self.ping).pack(side="left", padx=4)
+        self.again = ttk.Button(row, text="↻ Scan again", style="Action.TButton", command=self.start)
+        self.again.pack(side="left", padx=4)
         self.footer()
+        self.after(300, self.start)
 
-    def log(self, msg: str) -> None:
-        self.text.insert("end", msg + "\n")
-        self.text.see("end")
+    def start(self) -> None:
+        self.again.configure(state="disabled")
+        self.banner.configure(text="Checking...", fg=YELLOW)
+        self.sub.configure(text=f"Scanning for {self.WHAT}, about 10 seconds...")
+        self.listbox.delete(0, "end")
 
-    def scan(self) -> None:
-        if not which("nmcli"):
-            self.log("nmcli not found (NetworkManager).")
+        def worker() -> None:
+            try:
+                card, items, detail = self.probe()
+            except Exception as e:
+                card, items, detail = None, [], f"error: {e}"
+            try:
+                self.after(0, lambda: self.show(card, items, detail))
+            except Exception:
+                pass  # window closed during the scan
+        threading.Thread(target=worker, daemon=True).start()
+
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
+        raise NotImplementedError
+
+    def show(self, card: Optional[str], items: List[str], detail: str) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
             return
+        self.again.configure(state="normal")
+        for it in items:
+            self.listbox.insert("end", "  " + it)
+        if card is None:
+            self.banner.configure(text=f"✕  NO {self.TITLE.upper()} CARD FOUND", fg=RED)
+            self.sub.configure(text=detail or "The card is missing, disabled in BIOS, or has no driver. Press FAIL.")
+        elif items:
+            self.banner.configure(text=f"✓  {self.TITLE.upper()} WORKS — {len(items)} found", fg=GREEN)
+            self.sub.configure(text=f"Card: {card}.  Press PASS.")
+        else:
+            self.banner.configure(text=f"?  CARD FOUND, NOTHING NEARBY", fg=YELLOW)
+            self.sub.configure(text=f"Card: {card}. Turn on a phone's {self.WHAT[:-1] if self.WHAT.endswith('s') else self.WHAT} "
+                                    "and press Scan again.")
+            self.listbox.insert("end", "  (nothing found yet)")
+        bb(f"{self.TITLE.lower()}_scan", card=card, found=len(items), detail=detail[:1500])
+
+
+class WifiTestWindow(RadioTestWindow):
+    TITLE = "Wi-Fi"
+    WHAT = "Wi-Fi networks"
+
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
         run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
-        run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
-        status = run_cmd(["nmcli", "device", "status"])
-        self.log("--- nmcli device status ---")
-        self.log(status)
-        self.log("\n--- scan ---")
-        run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
-        time.sleep(1)
-        nm = run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,CHAN,SECURITY",
-                      "dev", "wifi", "list"], timeout=12)
-        self.log(nm)
-        if nm.strip():
-            bb("wifi_scan", source="nmcli", networks=len(nm.strip().splitlines()))
-            return
-        # NetworkManager can't scan (e.g. "unavailable"): scan with iw directly
         ifaces = re.findall(r"Interface\s+(\S+)", run_cmd(["iw", "dev"], timeout=5))
-        self.log(f"\n--- iw scan ({', '.join(ifaces) or 'no wireless interface'}) ---")
-        self.log(run_cmd(["rfkill", "list"], timeout=5))
-        found = 0
-        for ifc in ifaces:
-            run_cmd(["ip", "link", "set", ifc, "up"], timeout=5)
-            out = run_cmd(["iw", "dev", ifc, "scan"], timeout=20)
-            ssids = sorted({x.strip() for x in re.findall(r"SSID: (.*)", out) if x.strip()})
-            found += len(ssids)
-            self.log("\n".join(ssids) if ssids else (out.strip()[:400] or "no networks found"))
-        bb("wifi_scan", source="iw", interfaces=ifaces, networks=found, nm_status=status[:400])
-        if found:
-            self.log(f"\n✓ Wi-Fi card works: {found} network(s) found. Press PASS.")
+        if not ifaces:
+            return None, [], run_cmd(["rfkill", "list"], timeout=5)
+        card = ", ".join(ifaces)
+        nets: Dict[str, int] = {}
+        status = ""
+        if which("nmcli"):
+            run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+            status = run_cmd(["nmcli", "device", "status"])
+            run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
+            time.sleep(3)
+            for line in run_cmd(["nmcli", "-t", "-f", "SIGNAL,SSID", "dev", "wifi", "list"], timeout=12).splitlines():
+                sig, _, ssid = line.partition(":")
+                ssid = ssid.replace("\\:", ":").strip()
+                if ssid and sig.isdigit():
+                    nets[ssid] = max(nets.get(ssid, 0), int(sig))
+        if not nets:  # NetworkManager could not scan: ask the card directly
+            for ifc in ifaces:
+                run_cmd(["ip", "link", "set", ifc, "up"], timeout=5)
+                out = run_cmd(["iw", "dev", ifc, "scan"], timeout=20)
+                cur = None
+                for line in out.splitlines():
+                    m = re.search(r"signal: (-?[0-9.]+) dBm", line)
+                    if m:
+                        cur = min(100, max(0, 2 * (int(float(m.group(1))) + 100)))
+                    m = re.search(r"SSID: (.+)", line)
+                    if m and m.group(1).strip():
+                        nets[m.group(1).strip()] = max(nets.get(m.group(1).strip(), 0), cur or 0)
+        items = [f"{name}    {'▂▄▆█'[:max(1, min(4, sig // 25 + 1))]}  {sig}%"
+                 for name, sig in sorted(nets.items(), key=lambda kv: -kv[1])]
+        return card, items, status
 
-    def ping(self) -> None:
-        self.log("\n--- ping 1.1.1.1 ---")
-        self.log(run_cmd(["ping", "-c", "3", "-W", "2", "1.1.1.1"], timeout=12))
 
+class BluetoothTestWindow(RadioTestWindow):
+    TITLE = "Bluetooth"
+    WHAT = "Bluetooth devices"
 
-class BluetoothTestWindow(TestWindow):
-    def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Bluetooth Test", "860x620")
-        self.header("BLUETOOTH TEST", "Show the controller and scan for nearby devices.")
-        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
-                            font=("DejaVu Sans Mono", 10), wrap="none")
-        self.text.pack(fill="both", expand=True, padx=18, pady=8)
-        row = ttk.Frame(self, padding=(18, 4))
-        row.pack(fill="x")
-        ttk.Button(row, text="Show controller", style="Action.TButton",
-                   command=self.show).pack(side="left", padx=4)
-        ttk.Button(row, text="Scan 8s", style="Action.TButton",
-                   command=self.scan).pack(side="left", padx=4)
-        self.footer()
-
-    def log(self, msg: str) -> None:
-        self.text.insert("end", msg + "\n")
-        self.text.see("end")
-
-    def show(self) -> None:
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
         if not which("bluetoothctl"):
-            self.log("bluetoothctl not found (bluez).")
-            return
+            return None, [], "bluetoothctl not installed"
         run_cmd(["rfkill", "unblock", "bluetooth"], timeout=5)
-        self.log(run_cmd(["bluetoothctl", "show"], timeout=8))
-
-    def scan(self) -> None:
-        if not which("bluetoothctl"):
-            self.log("bluetoothctl not found (bluez).")
-            return
-        self.log("--- scan on (8s) ---")
-        self.log(run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=12))
+        show = run_cmd(["bluetoothctl", "show"], timeout=8)
+        m = re.search(r"Controller ([0-9A-F:]{17})", show)
+        if not m:
+            return None, [], show[:400] or run_cmd(["rfkill", "list"], timeout=5)
+        run_cmd(["bluetoothctl", "power", "on"], timeout=6)
+        run_cmd(["bluetoothctl", "--timeout", "10", "scan", "on"], timeout=15)
+        items = []
+        for line in run_cmd(["bluetoothctl", "devices"], timeout=6).splitlines():
+            mm = re.match(r"Device ([0-9A-F:]{17})\s*(.*)", line.strip())
+            if mm:
+                name = mm.group(2).strip()
+                if not name or name.replace("-", ":") == mm.group(1):
+                    name = f"(no name) {mm.group(1)}"
+                items.append(name)
+        items.sort(key=lambda n: n.startswith("(no name)"))
+        return f"controller {m.group(1)}", items, show
 
 
 class USBTestWindow(TestWindow):
