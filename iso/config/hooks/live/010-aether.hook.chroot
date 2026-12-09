@@ -41,6 +41,9 @@ ln -sf /usr/share/zoneinfo/Africa/Cairo /etc/localtime || true
 sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true
 sed -i 's/^# *ar_EG.UTF-8 UTF-8/ar_EG.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true
 locale-gen 2>/dev/null || true
+# Set here once instead of live-config re-running locales/tzdata/keyboard on every boot (~30 s).
+echo 'LANG=en_US.UTF-8' >/etc/default/locale
+echo 'Africa/Cairo' >/etc/timezone
 
 # Hostname + issue banner.
 echo aether >/etc/hostname

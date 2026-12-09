@@ -2,7 +2,7 @@
   "control": [
     { "VTOY_DEFAULT_MENU_MODE": "0" },
     { "VTOY_TREE_VIEW_MENU_STYLE": "1" },
-    { "VTOY_MENU_TIMEOUT": "15" },
+    { "VTOY_MENU_TIMEOUT": "5" },
     { "VTOY_DEFAULT_IMAGE": "/Aether-Diagnostics_VTGRUB2.iso" },
     { "VTOY_DEFAULT_SEARCH_ROOT": "/" },
     { "VTOY_MAX_SEARCH_LEVEL": "1" },
