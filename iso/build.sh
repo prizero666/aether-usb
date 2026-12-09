@@ -38,7 +38,7 @@ lb config \
   --iso-application "Aether Diagnostics" \
   --iso-publisher "PRIZERO Electronics" \
   --iso-volume "AETHER" \
-  --bootappend-live "boot=live components quiet loglevel=3 i915.enable_psr=0 hostname=aether locales=en_US.UTF-8 keyboard-layouts=us,eg timezone=Africa/Cairo" \
+  --bootappend-live "boot=live components quiet loglevel=3 i915.enable_psr=0 live-config.noautologin hostname=aether locales=en_US.UTF-8 keyboard-layouts=us,eg timezone=Africa/Cairo" \
   --linux-flavours amd64 \
   --memtest none \
   --debian-installer none \

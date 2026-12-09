@@ -10,8 +10,13 @@ systemctl enable aether-logs.service 2>/dev/null || true
 systemctl enable bluetooth.service 2>/dev/null || true
 
 # Root autologin on tty1 -> startx -> openbox -> aether app.
+# live-config writes its own getty autologin drop-in for a user called "user"
+# (which this image does not have).  Its file sorted after ours and won: tty1
+# tried to log in "user" 5 times, systemd gave up and the screen stayed black.
+# Boot with live-config.noautologin (build.sh) AND name ours so it sorts last.
 mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat >/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
+rm -f /etc/systemd/system/getty@tty1.service.d/autologin.conf
+cat >/etc/systemd/system/getty@tty1.service.d/zz-aether-autologin.conf <<'EOF'
 [Service]
 ExecStart=
 ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
