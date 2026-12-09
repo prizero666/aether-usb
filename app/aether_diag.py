@@ -313,7 +313,10 @@ def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, 
             notes.append(f"Battery health {health}%")
 
     storage = specs.get("storage", {}) or {}
-    if storage.get("health") == "Failed":
+    if "disks" in storage and not storage.get("disks"):
+        score -= 30
+        notes.append("No internal disk found (removed, dead, or hidden by RAID/RST in BIOS)")
+    elif storage.get("health") == "Failed":
         score -= 30
         notes.append("SMART health failed")
     elif storage.get("health") == "Warning":
@@ -342,7 +345,8 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
     score, reasons = compute_score(specs, results)
     grade = grade_from_score(score)
     verdict = verdict_from(score, results)
-    if (specs.get("storage", {}) or {}).get("health") == "Failed" and verdict == "READY FOR SALE":
+    st = specs.get("storage", {}) or {}
+    if verdict == "READY FOR SALE" and (st.get("health") == "Failed" or ("disks" in st and not st.get("disks"))):
         verdict = "NEEDS REPAIR"
     report = {
         "schema": "aether.intake.v1",
