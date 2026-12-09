@@ -444,6 +444,11 @@ def storage_info() -> Dict[str, Any]:
     return {
         "disks": disks,
         "hidden_reason": hidden,
+        # which path produced the list (lsblk failed on the 9/12 7410 and the
+        # sysfs fallback ran); the raw lsblk answer helps find out why
+        "source": "lsblk" if isinstance(data, dict) else "sysfs",
+        "lsblk_error": "" if isinstance(data, dict) else run(["lsblk", "-J", "-b", "-o",
+                       "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN,RM,MOUNTPOINT"], timeout=10)[:300] or "no output",
         "total_bytes": total,
         "total": human_bytes(total),
         "summary": " + ".join(summary_parts) if summary_parts else "N/A",
