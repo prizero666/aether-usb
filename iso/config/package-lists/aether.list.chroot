@@ -23,6 +23,7 @@ x11-utils
 xinput
 libinput-tools
 alsa-utils
+alsa-ucm-conf
 fswebcam
 v4l-utils
 smartmontools
@@ -30,6 +31,7 @@ dmidecode
 pciutils
 usbutils
 network-manager
+wpasupplicant
 bluez
 rfkill
 lm-sensors

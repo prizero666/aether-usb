@@ -1196,31 +1196,65 @@ class AudioTestWindow(TestWindow):
         self.status.configure(text="Recording 3 seconds...")
         self.update_idletasks()
 
+        def level(path: Path) -> int:
+            import struct
+            with wave.open(str(path), "rb") as w:
+                raw = w.readframes(w.getnframes())
+                ch = max(1, w.getnchannels())
+            samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
+            # loudest channel: a 4-channel DMIC can have silent slots
+            best = 0.0
+            for c in range(ch):
+                part = samples[c::ch]
+                if part:
+                    best = max(best, (sum(x * x for x in part) / len(part)) ** 0.5)
+            return min(100, int(best / 32768 * 400))
+
         def worker() -> None:
+            # Laptops (10th gen+ Intel) often have the built-in mic on a
+            # separate PCM (SOF DMIC, e.g. hw:0,6), not the default one.
+            # Record every capture device at once and keep the loudest.
+            # Field test 9/12: the 7410 mic "failed" on the default device.
             try:
-                cmd = ["arecord", "-q", "-d", "3", "-f", "S16_LE", "-r", "48000",
-                       "-c", "1", str(self.wav_path)]
-                subprocess.run(cmd, timeout=8)
-                with wave.open(str(self.wav_path), "rb") as w:
-                    n = w.getnframes()
-                    raw = w.readframes(n)
-                # RMS of signed 16-bit samples
-                import struct
-                samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
-                rms = (sum(s * s for s in samples) / max(1, len(samples))) ** 0.5
-                pct = min(100, int(rms / 32768 * 400))
-                self.after(0, lambda: self._record_done(pct))
+                devs = re.findall(r"card (\d+):.*?device (\d+):", run_cmd(["arecord", "-l"], timeout=6))
+                for card in sorted({c for c, _ in devs}):
+                    for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1", "Mic Boost"):
+                        subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%", "cap"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                targets = [f"plughw:{c},{d}" for c, d in devs] or ["default"]
+                procs = []
+                for i, dev in enumerate(targets):
+                    out = self.wav_path.with_name(f"mic_test_{i}.wav")
+                    cmd = ["arecord", "-q", "-D", dev, "-d", "3", "-f", "S16_LE", "-r", "48000",
+                           "-c", "2", str(out)]
+                    procs.append((dev, out, subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                                             stderr=subprocess.DEVNULL)))
+                results = []
+                for dev, out, pr in procs:
+                    try:
+                        pr.wait(timeout=10)
+                    except Exception:
+                        pr.kill()
+                    try:
+                        results.append((level(out), dev, out))
+                    except Exception:
+                        results.append((0, dev, out))
+                results.sort(reverse=True)
+                pct, dev, out = results[0]
+                shutil.copyfile(out, self.wav_path)
+                bb("mic_devices", levels={d: l for l, d, _ in results}, chosen=dev)
+                self.after(0, lambda: self._record_done(pct, dev))
             except Exception as e:
                 msg = str(e)
+                bb("mic_error", error=msg)
                 self.after(0, lambda: self.status.configure(text=f"Recording failed: {msg}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _record_done(self, pct: int) -> None:
-        bb("mic_level", level=pct)
+    def _record_done(self, pct: int, dev: str = "") -> None:
         self.level["value"] = pct
         if pct >= 2:
-            self.status.configure(text=f"Recording OK — signal level {pct}%. Play it back to confirm.")
+            self.status.configure(text=f"Recording OK ({dev}) — signal level {pct}%. Play it back to confirm.")
         else:
             self.status.configure(text="Recording is almost silent. Check the microphone / mute key.")
 
@@ -1394,13 +1428,34 @@ class WifiTestWindow(TestWindow):
         if not which("nmcli"):
             self.log("nmcli not found (NetworkManager).")
             return
+        run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
+        run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+        status = run_cmd(["nmcli", "device", "status"])
         self.log("--- nmcli device status ---")
-        self.log(run_cmd(["nmcli", "device", "status"]))
+        self.log(status)
         self.log("\n--- scan ---")
         run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
         time.sleep(1)
-        self.log(run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,CHAN,SECURITY",
-                          "dev", "wifi", "list"], timeout=12))
+        nm = run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,CHAN,SECURITY",
+                      "dev", "wifi", "list"], timeout=12)
+        self.log(nm)
+        if nm.strip():
+            bb("wifi_scan", source="nmcli", networks=len(nm.strip().splitlines()))
+            return
+        # NetworkManager can't scan (e.g. "unavailable"): scan with iw directly
+        ifaces = re.findall(r"Interface\s+(\S+)", run_cmd(["iw", "dev"], timeout=5))
+        self.log(f"\n--- iw scan ({', '.join(ifaces) or 'no wireless interface'}) ---")
+        self.log(run_cmd(["rfkill", "list"], timeout=5))
+        found = 0
+        for ifc in ifaces:
+            run_cmd(["ip", "link", "set", ifc, "up"], timeout=5)
+            out = run_cmd(["iw", "dev", ifc, "scan"], timeout=20)
+            ssids = sorted({x.strip() for x in re.findall(r"SSID: (.*)", out) if x.strip()})
+            found += len(ssids)
+            self.log("\n".join(ssids) if ssids else (out.strip()[:400] or "no networks found"))
+        bb("wifi_scan", source="iw", interfaces=ifaces, networks=found, nm_status=status[:400])
+        if found:
+            self.log(f"\n✓ Wi-Fi card works: {found} network(s) found. Press PASS.")
 
     def ping(self) -> None:
         self.log("\n--- ping 1.1.1.1 ---")
