@@ -801,7 +801,17 @@ class ScreenTestWindow(TestWindow):
 
     def ask_result(self) -> None:
         # draw a normal-looking panel with buttons instead of a native dialog
-        self.canvas.configure(bg=BG)
+        # The colour screens hide the pointer; it must come back here, or the
+        # technician cannot see PASS / FAIL (field test 9/12).
+        self.configure(cursor="")
+        self.canvas.configure(bg=BG, cursor="hand2")
+        for seq in ("<space>", "<Return>", "<Right>"):
+            self.unbind(seq)
+        self.bind("<Escape>", lambda e: None)
+        for key in ("p", "P"):
+            self.bind(f"<KeyPress-{key}>", lambda e: self.finish("Passed"))
+        for key in ("f", "F"):
+            self.bind(f"<KeyPress-{key}>", lambda e: self.finish("Failed"))
         self.canvas.delete("all")
         w = self.winfo_screenwidth()
         h = self.winfo_screenheight()
@@ -812,7 +822,7 @@ class ScreenTestWindow(TestWindow):
             text="Were all colors uniform?\nNo lines, banding, dead or stuck pixels?",
             fill=TEXT, font=(FONT, 18), justify="center")
         self.canvas.create_text(w // 2, h // 2 + 20,
-                                text="Click PASS if the panel is clean, FAIL if not.",
+                                text="Click PASS if the panel is clean, FAIL if not.   (keyboard: P = pass, F = fail)",
                                 fill=MUTED, font=(FONT, 14))
         self._btn(w // 2 - 180, h // 2 + 90, "PASS  ✓", GREEN, "Passed")
         self._btn(w // 2 + 180, h // 2 + 90, "FAIL  ✕", RED, "Failed")
@@ -834,8 +844,8 @@ class KeyboardTestWindow(TestWindow):
         super().__init__(parent, "Keyboard Test", "1280x720")
         self.keys: Dict[str, tk.Label] = {}
         self.pressed: set = set()
-        self.header("KEYBOARD TEST", "Press every key once. Green = detected. "
-                                     "Use the button at the bottom to fail missing keys.")
+        self.header("KEYBOARD TEST", "Press every key once (Space, Enter and Esc too). Green = detected. "
+                                     "Then click PASS / FAIL with the touchpad or a mouse.")
         body = ttk.Frame(self, padding=12)
         body.pack(fill="both", expand=True)
 
@@ -895,16 +905,31 @@ class KeyboardTestWindow(TestWindow):
         self.status.pack(anchor="w", padx=18, pady=(0, 4))
         extra = ttk.Button(self, text="Fail untested keys", style="Skip.TButton",
                            command=self.fail_missing)
-        self.footer(extra)
+        foot = self.footer(extra)
+        # Space / Enter used to press the focused button (SKIP) and Esc skipped
+        # the test (field test 9/12). Here every key is only a key: buttons never
+        # take keyboard focus and Esc does nothing; finish with the mouse/touchpad.
+        for b in list(foot.winfo_children()) + [extra]:
+            try:
+                b.configure(takefocus=False)
+            except Exception:
+                pass
+        self.unbind("<Escape>")
         self.bind("<KeyPress>", self.on_press)
         self.after(100, self.focus_force)
 
-    def on_press(self, event: tk.Event) -> None:
+    def on_press(self, event: tk.Event) -> str:
+        self.focus_set()  # keep focus on the window, never on a button
         k = str(event.keysym).lower()
+        # Num Lock off: the numpad sends navigation keysyms - count them as the digit keys
+        k = {"kp_home": "kp_7", "kp_up": "kp_8", "kp_prior": "kp_9", "kp_left": "kp_4", "kp_begin": "kp_5",
+             "kp_right": "kp_6", "kp_end": "kp_1", "kp_down": "kp_2", "kp_next": "kp_3",
+             "kp_insert": "kp_0", "kp_delete": "kp_decimal"}.get(k, k)
         if k in self.keys:
             self.keys[k].configure(bg=GREEN, fg="#08111f")
             self.pressed.add(k)
         self.status.configure(text=f"{len(self.pressed)} / {len(self.keys)} keys detected")
+        return "break"
 
     def fail_missing(self) -> None:
         missing = [k for k in self.keys if k not in self.pressed]
