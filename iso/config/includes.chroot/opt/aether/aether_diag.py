@@ -40,6 +40,7 @@ import os
 import queue
 import re
 import shutil
+import tempfile
 import subprocess
 import sys
 import threading
@@ -313,7 +314,10 @@ def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, 
             notes.append(f"Battery health {health}%")
 
     storage = specs.get("storage", {}) or {}
-    if storage.get("health") == "Failed":
+    if "disks" in storage and not storage.get("disks"):
+        score -= 30
+        notes.append("No internal disk found (removed, dead, or hidden by RAID/RST in BIOS)")
+    elif storage.get("health") == "Failed":
         score -= 30
         notes.append("SMART health failed")
     elif storage.get("health") == "Warning":
@@ -342,7 +346,8 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
     score, reasons = compute_score(specs, results)
     grade = grade_from_score(score)
     verdict = verdict_from(score, results)
-    if (specs.get("storage", {}) or {}).get("health") == "Failed" and verdict == "READY FOR SALE":
+    st = specs.get("storage", {}) or {}
+    if verdict == "READY FOR SALE" and (st.get("health") == "Failed" or ("disks" in st and not st.get("disks"))):
         verdict = "NEEDS REPAIR"
     report = {
         "schema": "aether.intake.v1",
@@ -614,7 +619,52 @@ td.v {{ font-weight:600; direction:ltr; text-align:left; }}
     return {"json": json_path, "html": html_path, "qr": qr_file}
 
 
+# ---------------------------------------------------------------------------
+# black box: every step and every error, one JSON line each, on the USB
+# (<data>/Aether_Reports/blackbox.jsonl). The last lines also go inside the
+# report, so an upload / QR-less failure can be diagnosed without photos.
+# ---------------------------------------------------------------------------
+
+BLACKBOX: Dict[str, Any] = {"path": None, "tail": []}
+
+
+def _boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:8]
+    except Exception:
+        return "noboot"
+
+
+BOOT_ID = _boot_id()
+
+
+def bb(kind: str, **data: Any) -> None:
+    rec = {"t": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "boot": BOOT_ID, "kind": kind}
+    for k, v in data.items():
+        rec[k] = v if isinstance(v, (int, float, bool, type(None))) else str(v)[:2000]
+    tail = BLACKBOX["tail"]
+    tail.append(rec)
+    del tail[:-200]
+    path = BLACKBOX.get("path") or Path("/root/Aether_Reports/blackbox.jsonl")
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        pass
+
+
 def upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
+    res = _upload_report(report, cfg, timeout)
+    if res is not None:
+        bb("upload", ok=bool(res.get("ok", True)) and not res.get("error"), error=res.get("error"),
+           url_set=bool(cfg.get("api_url")), token_set=bool(str(cfg.get("api_token") or "").strip()))
+    return res
+
+
+def _upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
     url = str(cfg.get("api_url") or "").strip()
     if not url or not cfg.get("upload_enabled"):
         return None
@@ -1334,6 +1384,17 @@ class AetherApp(tk.Tk):
 
         self.report_dir = find_data_dir(cfg)
         self.log_path = self.report_dir / "aether.log"
+        BLACKBOX["path"] = self.report_dir / "blackbox.jsonl"
+        try:
+            uptime = Path("/proc/uptime").read_text().split()[0]
+        except Exception:
+            uptime = "?"
+        bb("app_start", version=APP_VERSION, config=cfg.get("_config_path", "defaults"), report_dir=str(self.report_dir),
+           screen=f"{sw}x{sh}", root=is_root(), uptime_s=uptime, technician=cfg.get("technician", ""),
+           upload=bool(cfg.get("upload_enabled")), token_set=bool(str(cfg.get("api_token") or "").strip()),
+           cmdline=Path("/proc/cmdline").read_text().strip() if Path("/proc/cmdline").exists() else "")
+        self.report_callback_exception = lambda et, ev, tb: bb(
+            "tk_exception", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
         self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self.specs: Dict[str, Any] = {}
         self.results: Dict[str, str] = {}
@@ -1559,11 +1620,22 @@ class AetherApp(tk.Tk):
         threading.Thread(target=self._scan_worker, daemon=True).start()
 
     def _scan_worker(self) -> None:
+        bb("scan_start")
         try:
             specs = hw.collect_all(include_smart=True)
+            st = specs.get("storage", {}) or {}
+            bb("scan_done", seconds=specs.get("collect_seconds"), brand=specs.get("device", {}).get("brand"),
+               model=specs.get("device", {}).get("model"), serial=specs.get("device", {}).get("serial"),
+               cpu=specs.get("cpu", {}).get("model"), ram=specs.get("ram", {}).get("summary"),
+               disks=len(st.get("disks") or []), storage=st.get("summary"), smart=st.get("health"),
+               gpu=specs.get("gpu", {}).get("summary"), screen=specs.get("screen", {}).get("summary"),
+               battery=specs.get("battery", {}).get("summary"), secure_boot=specs.get("security", {}).get("secure_boot"),
+               oem_key=bool(specs.get("security", {}).get("windows_oem_key")))
             self.msg_q.put(("scan_done", specs))
         except Exception:
-            self.msg_q.put(("scan_error", traceback.format_exc(limit=4)))
+            err = traceback.format_exc(limit=4)
+            bb("scan_error", error=err)
+            self.msg_q.put(("scan_error", err))
 
     def _after_scan(self, specs: Dict[str, Any]) -> None:
         self.specs = specs
@@ -1594,6 +1666,8 @@ class AetherApp(tk.Tk):
             self._finish()
             return
         key, label, required = STEP_ORDER[self.current_step]
+        bb("test_start", test=key)
+        self._test_t0 = time.time()
         self._set_step(key, "running", "running")
         self._log(f"--- {label} ---", "accent")
         self.summary_label.configure(text=f"Test {self.current_step + 1}/{len(STEP_ORDER)}: {label}")
@@ -1620,6 +1694,7 @@ class AetherApp(tk.Tk):
             elif key == "Battery":
                 window = BatteryTestWindow(self)
         except Exception:
+            bb("test_open_error", test=key, error=traceback.format_exc(limit=3))
             self._log(f"Could not open {label}: {traceback.format_exc(limit=3)}", "bad")
             self.results[key] = "Error"
             self._set_step(key, "Error", "error")
@@ -1643,6 +1718,7 @@ class AetherApp(tk.Tk):
         if key == "Bluetooth" and result == "Skipped" and not self.cfg.get("require_bluetooth", False):
             result = "Skipped"
         self.results[key] = result
+        bb("test_result", test=key, result=result, seconds=round(time.time() - getattr(self, "_test_t0", time.time()), 1))
         self._set_step(key, result, result.lower())
         self._set_progress()
         tag = "ok" if result == "Passed" else ("bad" if result == "Failed" else "warn")
@@ -1655,6 +1731,8 @@ class AetherApp(tk.Tk):
         try:
             self.report = make_report(self.specs, self.results, self.cfg,
                                       notes=self.cfg.get("notes", ""))
+            bb("report_built", score=self.report.get("score"), grade=self.report.get("grade"), verdict=self.report.get("verdict"))
+            self.report["blackbox"] = list(BLACKBOX["tail"])[-80:]
             snapshot = None
             # Pick the newest webcam snapshot, if any.
             snaps = sorted(
@@ -1667,9 +1745,12 @@ class AetherApp(tk.Tk):
             self._log(f"HTML: {self.report_files['html']}", "ok")
             self._log(f"QR:   {self.report_files['qr']}", "ok")
             self._log(f"Score: {self.report['score']}/100 · Grade {self.report['grade']} · {self.report['verdict']}", "ok")
+            bb("report_written", qr_version=(self.report.get("qr") or {}).get("version"),
+               qr_len=len((self.report.get("qr") or {}).get("payload") or ""), report_id=self.report.get("id"))
             self._show_summary()
             self._upload_async()
         except Exception:
+            bb("report_failed", error=traceback.format_exc(limit=5))
             self._log(f"Report failed: {traceback.format_exc(limit=5)}", "bad")
             self.summary_label.configure(text="Report generation failed. See log.")
             self.start_btn.configure(state="normal")
@@ -1681,7 +1762,11 @@ class AetherApp(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Intake summary")
         win.configure(bg=BG)
-        win.geometry("980x720")
+        # Fit the screen (1366x768 / 1280x800 laptops were clipping the QR and the buttons).
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        ww, wh = min(1100, sw - 20), min(760, sh - 40)
+        win.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
+        bb("summary_shown", window=f"{ww}x{wh}", screen=f"{sw}x{sh}")
         win.transient(self)
         win.attributes("-topmost", True)
         win.grab_set()
@@ -1697,6 +1782,8 @@ class AetherApp(tk.Tk):
 
         body = ttk.Frame(win, padding=18)
         body.pack(fill="both", expand=True)
+        right = ttk.Frame(body)
+        right.pack(side="right", fill="y", padx=(18, 0))
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True)
         info = [
@@ -1728,11 +1815,18 @@ class AetherApp(tk.Tk):
         ttk.Button(left, text="Save notes & regenerate", style="Skip.TButton",
                    command=self._save_notes).pack(anchor="w", pady=6)
 
-        right = ttk.Frame(body)
-        right.pack(side="right", fill="y", padx=(18, 0))
         try:
-            img = tk.PhotoImage(file=str(self.report_files["qr"]))
-            # PhotoImage may not scale; show as-is (QR is ~ (n+8)*10 px).
+            # Redraw the QR so it fits the window height with whole-pixel modules
+            # (a clipped or blurred QR cannot be scanned by the phone).
+            qr_payload = (rep.get("qr") or {}).get("payload") or ""
+            qr_file = Path(str(self.report_files["qr"]))
+            if qr_payload:
+                matrix, _v = aqr.make_qr(qr_payload, ecc=str(self.cfg.get("qr_ecc", "M")).upper())
+                room = max(200, min(440, wh - 300))
+                scale = max(2, room // (len(matrix) + 8))
+                qr_file = Path(tempfile.gettempdir()) / "aether_summary_qr.png"
+                aqr.save_png(str(qr_file), matrix, scale=scale, border=4)
+            img = tk.PhotoImage(file=str(qr_file))
             self.qr_image = img
             tk.Label(right, image=img, bg="white").pack()
         except Exception:
@@ -1992,6 +2086,8 @@ def main() -> int:
     if not is_root():
         print("Aether must run as root on the live USB:  sudo python3 aether_diag.py")
         return 2
+    sys.excepthook = lambda et, ev, tb: bb("uncaught", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
+    threading.excepthook = lambda a: bb("thread_uncaught", error="".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback))[-1500:])
     try:
         cfg = load_config(args.config)
         app = AetherApp(cfg)
@@ -1999,6 +2095,7 @@ def main() -> int:
         return 0
     except Exception:
         err = traceback.format_exc()
+        bb("fatal", error=err[-1500:])
         try:
             (Path.home() / "aether_fatal_error.txt").write_text(err, encoding="utf-8")
         except Exception:

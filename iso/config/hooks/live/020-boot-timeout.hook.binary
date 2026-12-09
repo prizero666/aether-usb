@@ -1,0 +1,16 @@
+#!/bin/sh
+# The Debian live boot menu (GRUB for UEFI / Ventoy GRUB2 mode, isolinux for
+# BIOS) waits for Enter forever.  A technician who walks away comes back to a
+# menu instead of the test.  Boot the first entry by itself after 5 seconds.
+set -e
+for cfg in boot/grub/grub.cfg boot/grub/config.cfg; do
+  [ -f "$cfg" ] || continue
+  sed -i '/^set timeout=/d;/^set default=/d' "$cfg"
+  sed -i '1i set default=0\nset timeout=3' "$cfg"
+done
+for cfg in isolinux/isolinux.cfg isolinux/menu.cfg syslinux/syslinux.cfg; do
+  [ -f "$cfg" ] || continue
+  sed -i '/^timeout /d' "$cfg"
+  sed -i '1i timeout 30' "$cfg"
+done
+echo "[aether] boot menu timeout set to 5s"

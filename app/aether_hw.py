@@ -692,13 +692,10 @@ def windows_oem_key() -> str:
     raw = read_bytes("/sys/firmware/acpi/tables/MSDM")
     if not raw:
         return ""
-    # The key is the last 29 UTF-16LE characters before the trailing NULs.
-    tail = raw[-64:]
-    try:
-        text = tail.decode("utf-16-le", "ignore")
-    except Exception:
-        return ""
-    m = re.search(r"[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}", text)
+    # ACPI MSDM: 56-byte header, then the product key as 29 ASCII characters.
+    text = raw[56:].decode("ascii", "ignore") if len(raw) > 56 else ""
+    m = re.search(r"[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}", text) or \
+        re.search(r"[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}", raw.decode("latin-1", "ignore"))
     return m.group(0) if m else ""
 
 
@@ -806,6 +803,9 @@ def collect_all(include_smart: bool = True) -> Dict[str, Any]:
 
     brand = dmi("sys_vendor") or "N/A"
     model = dmi("product_name") or "N/A"
+    version = dmi("product_version")
+    if brand.upper().startswith("LENOVO") and version and re.search(r"[A-Za-z]{3,}", version):
+        model = version  # "ThinkPad T14 Gen 1" instead of "20S0000GUS"
     serial = dmi("product_serial") or dmi("chassis_serial") or "N/A"
     uuid = dmi("product_uuid") or "N/A"
     board = dmi("board_name") or "N/A"

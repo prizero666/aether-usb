@@ -7,6 +7,7 @@ if [ -z "${DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ] && ! grep -qw aether.noki
     # screen that restarts startx forever.
     startx -- -nolisten tcp -br >/tmp/startx.log 2>&1
     rc=$?
+    /usr/local/sbin/aether-blackbox startx_exit "rc=$rc" "xorg_errors=$(grep -c '(EE)' /var/log/Xorg.0.log /root/.local/share/xorg/Xorg.0.log 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')" >/dev/null 2>&1 || true
     /usr/local/sbin/aether-collect-logs once >/dev/null 2>&1 || true
     setterm -cursor on 2>/dev/null || true
     clear
