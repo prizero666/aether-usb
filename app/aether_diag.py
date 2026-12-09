@@ -1825,6 +1825,13 @@ class AetherApp(tk.Tk):
         self.reboot_btn = ttk.Button(steps_card, text=f"Reboot → {self.cfg.get('windows_label', 'Windows')}",
                                      style="Skip.TButton", command=self.reboot)
         self.reboot_btn.pack(fill="x", pady=3)
+        # Field test 9/12: a way out without holding the power button.
+        exit_row = ttk.Frame(steps_card, style="Card.TFrame")
+        exit_row.pack(fill="x", pady=3)
+        ttk.Button(exit_row, text="⏻ Shut down", style="Fail.TButton",
+                   command=lambda: self.power("poweroff")).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(exit_row, text="↻ Restart", style="Skip.TButton",
+                   command=lambda: self.power("reboot")).pack(side="left", fill="x", expand=True, padx=(2, 0))
 
         # right card
         right = ttk.Frame(body, style="Card.TFrame", padding=12)
@@ -2304,6 +2311,46 @@ class AetherApp(tk.Tk):
             except Exception as e:
                 self._log(f"Reboot failed: {e}", "bad")
         ttk.Button(row, text="Reboot now", style="Fail.TButton", command=do).pack(side="left", padx=6)
+
+    def power(self, action: str) -> None:
+        """Shut down or restart cleanly: saves the report files to the USB
+        (sync) first, so nothing is lost the way it can be with the power key."""
+        win = tk.Toplevel(self)
+        win.title("Shut down" if action == "poweroff" else "Restart")
+        win.configure(bg=BG)
+        win.geometry("520x230")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        title = "SHUT DOWN THE LAPTOP?" if action == "poweroff" else "RESTART THE LAPTOP?"
+        ttk.Label(win, text=title, style="TestTitle.TLabel").pack(pady=(18, 6))
+        unfinished = self.running and not self.report
+        ttk.Label(win, text=("The intake is NOT finished — its results will be lost.\n" if unfinished else
+                             "The report is saved on the USB.\n") +
+                  ("You can unplug the USB after the screen turns off." if action == "poweroff"
+                   else "Leave the USB in to start Aether again, or unplug it to start Windows."),
+                  style="Sub.TLabel", justify="center").pack()
+        row = ttk.Frame(win)
+        row.pack(pady=18)
+        ttk.Button(row, text="Cancel", style="Skip.TButton", command=win.destroy).pack(side="left", padx=6)
+
+        def do() -> None:
+            win.destroy()
+            bb("power", action=action, unfinished=unfinished)
+            self._log("Shutting down..." if action == "poweroff" else "Restarting...", "warn")
+            try:
+                os.sync()
+            except Exception:
+                pass
+            try:
+                subprocess.Popen(["systemctl", action], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                self._log(f"{action} failed: {e}", "bad")
+        ttk.Button(row, text="Shut down now" if action == "poweroff" else "Restart now",
+                   style="Fail.TButton", command=do).pack(side="left", padx=6)
 
     def on_close(self) -> None:
         self.closed = True
