@@ -31,5 +31,4 @@ PRIZERO / AETHER — QUICK START
    Deploy server/intake.php and run server/schema.sql.
 
 WARNING: The Windows template erases the internal disk.
-Default Windows login after auto-install: PRIZERO / PZ_Intake_2026!
-Change it after the first login.
+Windows after auto-install: account PRIZERO with no password (the customer sets their own).

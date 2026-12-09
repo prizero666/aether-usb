@@ -88,7 +88,8 @@ STEP_ORDER = [
     ("LCD", "LCD / Screen", True),
     ("Keyboard", "Keyboard", True),
     ("Touchpad", "Touchpad", True),
-    ("Speakers/Mic", "Speakers & Microphone", False),
+    ("Speakers", "Speakers", False),
+    ("Microphone", "Microphone", False),
     ("Webcam", "Webcam", False),
     ("Wi-Fi", "Wi-Fi", False),
     ("Bluetooth", "Bluetooth", False),
@@ -117,7 +118,34 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "windows_label": "Windows 11",
     "reboot_command": "systemctl reboot",
     "notes": "",
+    # Store Wi-Fi: Aether joins it at start so the report uploads by itself.
+    "wifi_ssid": "",
+    "wifi_password": "",
 }
+
+
+def wifi_autoconnect(cfg: Dict[str, Any]) -> None:
+    ssid = str(cfg.get("wifi_ssid") or "").strip()
+    if not ssid or not which("nmcli"):
+        return
+
+    def worker() -> None:
+        run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
+        run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+        out = ""
+        for attempt in range(6):  # the card can take a while to come up after boot
+            time.sleep(5)
+            run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
+            cmd = ["nmcli", "--wait", "25", "dev", "wifi", "connect", ssid]
+            pw = str(cfg.get("wifi_password") or "")
+            if pw:
+                cmd += ["password", pw]
+            out = run_cmd(cmd, timeout=35)
+            if "successfully" in out.lower():
+                bb("wifi_autoconnect", ok=True, attempt=attempt + 1)
+                return
+        bb("wifi_autoconnect", ok=False, error=out[-300:])
+    threading.Thread(target=worker, daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +344,14 @@ def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, 
     storage = specs.get("storage", {}) or {}
     if "disks" in storage and not storage.get("disks"):
         score -= 30
-        notes.append("No internal disk found (removed, dead, or hidden by RAID/RST in BIOS)")
+        why = storage.get("hidden_reason")
+        if why == "RAID_RST":
+            notes.append("No disk visible: BIOS storage mode is RAID On (Intel RST). "
+                         "Switch SATA/NVMe Operation to AHCI for the test, then set it back")
+        elif why == "VMD":
+            notes.append("No disk visible: Intel VMD is on in BIOS. Turn VMD off for the test, then back on")
+        else:
+            notes.append("No internal disk found (removed, dead, or hidden by RAID/RST in BIOS)")
     elif storage.get("health") == "Failed":
         score -= 30
         notes.append("SMART health failed")
@@ -399,6 +434,10 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
     return report
 
 
+QR_TEST_CODES = {"LCD": "lcd", "Keyboard": "kb", "Touchpad": "tp", "Speakers": "spk", "Microphone": "mic",
+                 "Webcam": "cam", "Wi-Fi": "wifi", "Bluetooth": "bt", "USB": "usb", "Battery": "bat"}
+
+
 def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     d = report.get("device", {})
     s = report.get("specs", {})
@@ -418,7 +457,17 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "grade": report.get("grade"),
         "score": report.get("score"),
         "verdict": report.get("verdict"),
+        # Test results ride in the QR too, so the intake system gets them even
+        # when the laptop has no internet to upload (field test 9/12).
+        "t": {QR_TEST_CODES.get(k, k): (str(v)[:1] or "?") for k, v in (report.get("tests") or {}).items()},
+        "disk": s.get("storage", {}).get("hidden_reason") or None,
+        "bfull": (s.get("battery", {}).get("batteries") or [{}])[0].get("full_wh"),
+        "bdes": (s.get("battery", {}).get("batteries") or [{}])[0].get("design_wh"),
+        "bcyc": (s.get("battery", {}).get("batteries") or [{}])[0].get("cycle_count") or None,
+        "kbl": s.get("inputs", {}).get("keyboard_backlight"),
+        "touch": s.get("inputs", {}).get("touchscreen"),
     }
+    payload = {k: v for k, v in payload.items() if v not in (None, "", {})}
     js = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     base = str(cfg.get("qr_base_url") or "").strip()
     if base:
@@ -801,7 +850,17 @@ class ScreenTestWindow(TestWindow):
 
     def ask_result(self) -> None:
         # draw a normal-looking panel with buttons instead of a native dialog
-        self.canvas.configure(bg=BG)
+        # The colour screens hide the pointer; it must come back here, or the
+        # technician cannot see PASS / FAIL (field test 9/12).
+        self.configure(cursor="")
+        self.canvas.configure(bg=BG, cursor="hand2")
+        for seq in ("<space>", "<Return>", "<Right>"):
+            self.unbind(seq)
+        self.bind("<Escape>", lambda e: None)
+        for key in ("p", "P"):
+            self.bind(f"<KeyPress-{key}>", lambda e: self.finish("Passed"))
+        for key in ("f", "F"):
+            self.bind(f"<KeyPress-{key}>", lambda e: self.finish("Failed"))
         self.canvas.delete("all")
         w = self.winfo_screenwidth()
         h = self.winfo_screenheight()
@@ -812,7 +871,7 @@ class ScreenTestWindow(TestWindow):
             text="Were all colors uniform?\nNo lines, banding, dead or stuck pixels?",
             fill=TEXT, font=(FONT, 18), justify="center")
         self.canvas.create_text(w // 2, h // 2 + 20,
-                                text="Click PASS if the panel is clean, FAIL if not.",
+                                text="Click PASS if the panel is clean, FAIL if not.   (keyboard: P = pass, F = fail)",
                                 fill=MUTED, font=(FONT, 14))
         self._btn(w // 2 - 180, h // 2 + 90, "PASS  ✓", GREEN, "Passed")
         self._btn(w // 2 + 180, h // 2 + 90, "FAIL  ✕", RED, "Failed")
@@ -834,8 +893,8 @@ class KeyboardTestWindow(TestWindow):
         super().__init__(parent, "Keyboard Test", "1280x720")
         self.keys: Dict[str, tk.Label] = {}
         self.pressed: set = set()
-        self.header("KEYBOARD TEST", "Press every key once. Green = detected. "
-                                     "Use the button at the bottom to fail missing keys.")
+        self.header("KEYBOARD TEST", "Press every key once (Space, Enter and Esc too). Green = detected. "
+                                     "Then click PASS / FAIL with the touchpad or a mouse.")
         body = ttk.Frame(self, padding=12)
         body.pack(fill="both", expand=True)
 
@@ -895,16 +954,31 @@ class KeyboardTestWindow(TestWindow):
         self.status.pack(anchor="w", padx=18, pady=(0, 4))
         extra = ttk.Button(self, text="Fail untested keys", style="Skip.TButton",
                            command=self.fail_missing)
-        self.footer(extra)
+        foot = self.footer(extra)
+        # Space / Enter used to press the focused button (SKIP) and Esc skipped
+        # the test (field test 9/12). Here every key is only a key: buttons never
+        # take keyboard focus and Esc does nothing; finish with the mouse/touchpad.
+        for b in list(foot.winfo_children()) + [extra]:
+            try:
+                b.configure(takefocus=False)
+            except Exception:
+                pass
+        self.unbind("<Escape>")
         self.bind("<KeyPress>", self.on_press)
         self.after(100, self.focus_force)
 
-    def on_press(self, event: tk.Event) -> None:
+    def on_press(self, event: tk.Event) -> str:
+        self.focus_set()  # keep focus on the window, never on a button
         k = str(event.keysym).lower()
+        # Num Lock off: the numpad sends navigation keysyms - count them as the digit keys
+        k = {"kp_home": "kp_7", "kp_up": "kp_8", "kp_prior": "kp_9", "kp_left": "kp_4", "kp_begin": "kp_5",
+             "kp_right": "kp_6", "kp_end": "kp_1", "kp_down": "kp_2", "kp_next": "kp_3",
+             "kp_insert": "kp_0", "kp_delete": "kp_decimal"}.get(k, k)
         if k in self.keys:
             self.keys[k].configure(bg=GREEN, fg="#08111f")
             self.pressed.add(k)
         self.status.configure(text=f"{len(self.pressed)} / {len(self.keys)} keys detected")
+        return "break"
 
     def fail_missing(self) -> None:
         missing = [k for k in self.keys if k not in self.pressed]
@@ -919,33 +993,164 @@ class KeyboardTestWindow(TestWindow):
 # ---------------------------------------------------------------------------
 
 class TouchpadTestWindow(TestWindow):
+    """Checklist of touchpad actions.  Clicks and two-finger scroll come from
+    X11; pinch and swipe come from `libinput debug-events` (we run as root),
+    because X11 core events have no pinch."""
+
+    ITEMS = [
+        ("move", "Move the pointer", True),
+        ("left", "Left click / one-finger tap", True),
+        ("right", "Right click / two-finger tap", True),
+        ("scroll_v", "Two-finger scroll up AND down", True),
+        ("scroll_h", "Two-finger scroll left / right", False),
+        ("zoom_in", "Pinch: zoom in (fingers apart)", False),
+        ("zoom_out", "Pinch: zoom out (fingers together)", False),
+        ("swipe", "Three/four-finger swipe", False),
+    ]
+
     def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Touchpad Test", "860x600")
-        self.header("TOUCHPAD TEST", "Move one finger inside the box, then tap/click. "
-                                     "Draw a circle to prove movement.")
+        super().__init__(parent, "Touchpad Test", "900x640")
+        self.header("TOUCHPAD TEST", "Do every action below on the touchpad. Each line turns green when detected.")
         info = parent.specs.get("inputs", {}).get("touchpad", "Unknown") if parent.specs else "Unknown"
         ttk.Label(self, text=f"Detected device: {info}", style="Muted.TLabel").pack(anchor="w", padx=18)
-        self.canvas = tk.Canvas(self, bg=BG2, highlightbackground=BG3, highlightthickness=2)
-        self.canvas.pack(fill="both", expand=True, padx=18, pady=12)
-        self.canvas.create_text(430, 60, text="Draw here", fill=MUTED, font=(FONT, 16))
-        self.points = 0
-        self.max_dist = 0.0
-        self.last = None
-        self.canvas.bind("<B1-Motion>", self.on_move)
-        self.canvas.bind("<Button-1>", self.on_move)
+        body = ttk.Frame(self, padding=(18, 8))
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="y", padx=(0, 12))
+        self.done: Dict[str, bool] = {}
+        self.rows: Dict[str, tk.Label] = {}
+        for key, text, req in self.ITEMS:
+            lab = tk.Label(left, text=f"○  {text}" + ("" if req else "  (if supported)"),
+                           bg=BG, fg=MUTED, font=(FONT, 12), anchor="w")
+            lab.pack(fill="x", pady=3)
+            self.rows[key] = lab
+        self.canvas = tk.Canvas(body, bg=BG2, highlightbackground=BG3, highlightthickness=2)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.create_text(20, 20, anchor="nw", fill=MUTED, font=(FONT, 13),
+                                text="Do the actions here")
+        self._scroll_seen = set()
+        self._last = None
+        self._moved = 0.0
+        for seq in ("<Motion>", "<B1-Motion>"):
+            self.canvas.bind(seq, self.on_move)
+        self.canvas.bind("<Button-1>", lambda e: self._tick("left", e))
+        self.canvas.bind("<Button-3>", lambda e: self._tick("right", e))
+        self.canvas.bind("<Button-2>", lambda e: self._tick("right", e))
+        self.canvas.bind("<Button-4>", lambda e: self._scroll("up"))
+        self.canvas.bind("<Button-5>", lambda e: self._scroll("down"))
+        for btn, d in ((6, "left"), (7, "right")):
+            try:  # not every Tk build accepts buttons > 5
+                self.canvas.bind(f"<Button-{btn}>", lambda e, d=d: self._scroll(d))
+            except tk.TclError:
+                pass
+        self.canvas.bind("<Shift-Button-4>", lambda e: self._scroll("left"))
+        self.canvas.bind("<Shift-Button-5>", lambda e: self._scroll("right"))
         self.status = ttk.Label(self, text="Waiting for touchpad input...", style="Muted.TLabel")
         self.status.pack(anchor="w", padx=18)
         self.footer()
+        self.proc: Optional[subprocess.Popen] = None
+        self._q: "queue.Queue[str]" = queue.Queue()
+        self._start_gestures()
+        self.after(150, self._poll)
 
+    # ---- X11 side
     def on_move(self, event: tk.Event) -> None:
-        self.points += 1
-        if self.last:
-            d = ((event.x - self.last[0]) ** 2 + (event.y - self.last[1]) ** 2) ** 0.5
-            self.max_dist += d
-        self.last = (event.x, event.y)
-        self.canvas.create_oval(event.x - 3, event.y - 3, event.x + 3, event.y + 3,
-                                fill=BRAND, outline="")
-        self.status.configure(text=f"Movement detected: {int(self.max_dist)} px")
+        if self._last:
+            self._moved += ((event.x - self._last[0]) ** 2 + (event.y - self._last[1]) ** 2) ** 0.5
+        self._last = (event.x, event.y)
+        if event.state & 0x100:
+            self.canvas.create_oval(event.x - 3, event.y - 3, event.x + 3, event.y + 3, fill=BRAND, outline="")
+        if self._moved > 300:
+            self._tick("move")
+
+    def _tick(self, key: str, event: Optional[tk.Event] = None) -> None:
+        if event is not None:
+            col = GREEN if key == "left" else BLUE
+            self.canvas.create_oval(event.x - 9, event.y - 9, event.x + 9, event.y + 9, outline=col, width=3)
+        if self.done.get(key):
+            return
+        self.done[key] = True
+        text = next(t for k, t, _ in self.ITEMS if k == key)
+        self.rows[key].configure(text=f"✓  {text}", fg=GREEN)
+        bb("touchpad_action", action=key)
+        need = [k for k, _, r in self.ITEMS if r and not self.done.get(k)]
+        self.status.configure(text="All basic actions work. Press PASS." if not need
+                              else f"Still needed: {', '.join(need)}")
+
+    def _scroll(self, d: str) -> None:
+        self._scroll_seen.add(d)
+        if {"up", "down"} <= self._scroll_seen:
+            self._tick("scroll_v")
+        if self._scroll_seen & {"left", "right"}:
+            self._tick("scroll_h")
+
+    # ---- libinput side (pinch / swipe / finger scroll)
+    def _start_gestures(self) -> None:
+        if not which("libinput"):
+            bb("touchpad_libinput_missing")
+            return
+        cmd = ["libinput", "debug-events"]
+        if which("stdbuf"):
+            cmd = ["stdbuf", "-oL"] + cmd
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True, bufsize=1)
+        except Exception as e:
+            bb("touchpad_libinput_error", error=str(e))
+            return
+
+        def reader() -> None:
+            try:
+                for line in self.proc.stdout:  # type: ignore[union-attr]
+                    if "GESTURE_" in line or "SCROLL_FINGER" in line:
+                        self._q.put(line)
+            except Exception:
+                pass
+        threading.Thread(target=reader, daemon=True).start()
+
+    _SCALE = re.compile(r"\)\s+([0-9]+\.[0-9]+)\s+@")
+
+    def _poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        pinch_scale = getattr(self, "_pinch_scale", None)
+        while True:
+            try:
+                line = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if "GESTURE_PINCH_UPDATE" in line:
+                m = self._SCALE.search(line)
+                if m:
+                    pinch_scale = float(m.group(1))
+            elif "GESTURE_PINCH_END" in line:
+                if pinch_scale:
+                    if pinch_scale > 1.12:
+                        self._tick("zoom_in")
+                    elif pinch_scale < 0.9:
+                        self._tick("zoom_out")
+                pinch_scale = None
+            elif "GESTURE_SWIPE_BEGIN" in line:
+                self._tick("swipe")
+            elif "POINTER_SCROLL_FINGER" in line:
+                m = re.search(r"vert\s+(-?[0-9.]+)", line)
+                if m and float(m.group(1)) != 0:
+                    self._scroll("up" if float(m.group(1)) < 0 else "down")
+                m = re.search(r"horiz\s+(-?[0-9.]+)", line)
+                if m and float(m.group(1)) != 0:
+                    self._scroll("left" if float(m.group(1)) < 0 else "right")
+        self._pinch_scale = pinch_scale
+        self.after(100, self._poll)
+
+    def finish(self, result: str) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        missing = [k for k, _, _ in self.ITEMS if not self.done.get(k)]
+        bb("touchpad_result", result=result, done=sorted(self.done), missing=missing)
+        super().finish(result)
 
 
 # ---------------------------------------------------------------------------
@@ -953,10 +1158,18 @@ class TouchpadTestWindow(TestWindow):
 # ---------------------------------------------------------------------------
 
 class AudioTestWindow(TestWindow):
-    def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Audio Test", "780x560")
+    """mode="speakers": tone left then right.  mode="mic": record 3 s, show
+    the level, play it back.  Separate tests so a laptop with good speakers
+    and a dead mic is reported correctly (field test 9/12, Latitude 7410)."""
+
+    def __init__(self, parent: "AetherApp", mode: str = "speakers"):
+        self.mode = mode
+        super().__init__(parent, "Speakers Test" if mode == "speakers" else "Microphone Test", "780x560")
         self.parent = parent
-        self.header("SPEAKERS & MICROPHONE", "Play the tone, then record 3 seconds and play it back.")
+        if mode == "speakers":
+            self.header("SPEAKERS TEST", "Play the tone: you should hear the LEFT speaker, then the RIGHT one.")
+        else:
+            self.header("MICROPHONE TEST", "Press Record and talk for 3 seconds, then play it back.")
         self.wav_path = parent.report_dir / "mic_test.wav"
         self.tone_path = parent.report_dir / "tone_test.wav"
         self._make_tone()
@@ -965,14 +1178,17 @@ class AudioTestWindow(TestWindow):
         self.status.pack(anchor="w", padx=18, pady=8)
         row = ttk.Frame(self, padding=(18, 4))
         row.pack(fill="x")
-        ttk.Button(row, text="▶ Play test tone", style="Action.TButton",
-                   command=self.play_tone).pack(side="left", padx=4)
-        ttk.Button(row, text="● Record 3s", style="Action.TButton",
-                   command=self.record).pack(side="left", padx=4)
-        ttk.Button(row, text="▶ Play recording", style="Action.TButton",
-                   command=self.play_recording).pack(side="left", padx=4)
+        if mode == "speakers":
+            ttk.Button(row, text="▶ Play test tone (left → right)", style="Action.TButton",
+                       command=self.play_tone).pack(side="left", padx=4)
+        else:
+            ttk.Button(row, text="● Record 3s", style="Action.TButton",
+                       command=self.record).pack(side="left", padx=4)
+            ttk.Button(row, text="▶ Play recording", style="Action.TButton",
+                       command=self.play_recording).pack(side="left", padx=4)
         self.level = ttk.Progressbar(self, maximum=100)
-        self.level.pack(fill="x", padx=18, pady=12)
+        if mode == "mic":
+            self.level.pack(fill="x", padx=18, pady=12)
         self.footer()
 
     def _make_tone(self) -> None:
@@ -1021,30 +1237,74 @@ class AudioTestWindow(TestWindow):
         self.status.configure(text="Recording 3 seconds...")
         self.update_idletasks()
 
+        def level(path: Path) -> int:
+            import struct
+            with wave.open(str(path), "rb") as w:
+                raw = w.readframes(w.getnframes())
+                ch = max(1, w.getnchannels())
+            samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
+            # loudest channel: a 4-channel DMIC can have silent slots
+            best = 0.0
+            for c in range(ch):
+                part = samples[c::ch]
+                if part:
+                    best = max(best, (sum(x * x for x in part) / len(part)) ** 0.5)
+            return min(100, int(best / 32768 * 400))
+
         def worker() -> None:
+            # Laptops (10th gen+ Intel) often have the built-in mic on a
+            # separate PCM (SOF DMIC, e.g. hw:0,6), not the default one.
+            # Record every capture device at once and keep the loudest.
+            # Field test 9/12: the 7410 mic "failed" on the default device.
             try:
-                cmd = ["arecord", "-q", "-d", "3", "-f", "S16_LE", "-r", "48000",
-                       "-c", "1", str(self.wav_path)]
-                subprocess.run(cmd, timeout=8)
-                with wave.open(str(self.wav_path), "rb") as w:
-                    n = w.getnframes()
-                    raw = w.readframes(n)
-                # RMS of signed 16-bit samples
-                import struct
-                samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
-                rms = (sum(s * s for s in samples) / max(1, len(samples))) ** 0.5
-                pct = min(100, int(rms / 32768 * 400))
-                self.after(0, lambda: self._record_done(pct))
+                devs = re.findall(r"card (\d+):.*?device (\d+):", run_cmd(["arecord", "-l"], timeout=6))
+                for card in sorted({c for c, _ in devs}):
+                    for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1", "Mic Boost",
+                                "Internal Mic Boost", "Headset Mic"):
+                        subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%", "cap", "unmute"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                    # Dell/HP Realtek codecs: the built-in mic is an "Input Source" choice
+                    for src in ("Internal Mic", "Mic"):
+                        r = subprocess.run(["amixer", "-q", "-c", card, "sset", "Input Source", src],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                        if r.returncode == 0:
+                            break
+                bb("mic_setup", devices=run_cmd(["arecord", "-l"], timeout=6)[-600:],
+                   controls=run_cmd(["amixer", "scontents"], timeout=6)[-1500:])
+                targets = [f"plughw:{c},{d}" for c, d in devs] or ["default"]
+                procs = []
+                for i, dev in enumerate(targets):
+                    out = self.wav_path.with_name(f"mic_test_{i}.wav")
+                    cmd = ["arecord", "-q", "-D", dev, "-d", "3", "-f", "S16_LE", "-r", "48000",
+                           "-c", "2", str(out)]
+                    procs.append((dev, out, subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                                             stderr=subprocess.DEVNULL)))
+                results = []
+                for dev, out, pr in procs:
+                    try:
+                        pr.wait(timeout=10)
+                    except Exception:
+                        pr.kill()
+                    try:
+                        results.append((level(out), dev, out))
+                    except Exception:
+                        results.append((0, dev, out))
+                results.sort(reverse=True)
+                pct, dev, out = results[0]
+                shutil.copyfile(out, self.wav_path)
+                bb("mic_devices", levels={d: l for l, d, _ in results}, chosen=dev)
+                self.after(0, lambda: self._record_done(pct, dev))
             except Exception as e:
                 msg = str(e)
+                bb("mic_error", error=msg)
                 self.after(0, lambda: self.status.configure(text=f"Recording failed: {msg}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _record_done(self, pct: int) -> None:
+    def _record_done(self, pct: int, dev: str = "") -> None:
         self.level["value"] = pct
         if pct >= 2:
-            self.status.configure(text=f"Recording OK — signal level {pct}%. Play it back to confirm.")
+            self.status.configure(text=f"Recording OK ({dev}) — signal level {pct}%. Play it back to confirm.")
         else:
             self.status.configure(text="Recording is almost silent. Check the microphone / mute key.")
 
@@ -1195,139 +1455,201 @@ class WebcamTestWindow(TestWindow):
 # Wi-Fi / Bluetooth / USB
 # ---------------------------------------------------------------------------
 
-class WifiTestWindow(TestWindow):
+class RadioTestWindow(TestWindow):
+    """Shared layout for Wi-Fi and Bluetooth: one big YES / NO line and a
+    plain list of what was found, like the Windows panel.  The scan starts
+    by itself; raw command output goes to the black box, not the screen.
+    Field test 9/12: the technician could not tell from the raw bluetoothctl
+    and nmcli output whether the card worked."""
+
+    TITLE = ""
+    WHAT = ""
+    HINT = ""
+    EMPTY = ""
+
     def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Wi-Fi Test", "860x620")
-        self.header("WI-FI TEST", "Scan for networks, then ping the internet if a network is connected.")
-        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
-                            font=("DejaVu Sans Mono", 10), wrap="none")
-        self.text.pack(fill="both", expand=True, padx=18, pady=8)
+        super().__init__(parent, f"{self.TITLE} Test", "860x620")
+        self.header(f"{self.TITLE.upper()} TEST", self.HINT or f"Looking for nearby {self.WHAT}. "
+                    "Turn on a phone's hotspot / Bluetooth nearby if the list stays empty.")
+        self.banner = tk.Label(self, text="Checking...", bg=BG, fg=YELLOW,
+                               font=(FONT, 22, "bold"), anchor="w")
+        self.banner.pack(fill="x", padx=18, pady=(6, 0))
+        self.sub = ttk.Label(self, text="", style="Muted.TLabel")
+        self.sub.pack(anchor="w", padx=18)
+        self.listbox = tk.Listbox(self, bg=BG2, fg=TEXT, font=(FONT, 13), relief="flat",
+                                  highlightthickness=0, activestyle="none")
+        self.listbox.pack(fill="both", expand=True, padx=18, pady=8)
         row = ttk.Frame(self, padding=(18, 4))
         row.pack(fill="x")
-        ttk.Button(row, text="Scan networks", style="Action.TButton",
-                   command=self.scan).pack(side="left", padx=4)
-        ttk.Button(row, text="Ping 1.1.1.1", style="Action.TButton",
-                   command=self.ping).pack(side="left", padx=4)
+        self.again = ttk.Button(row, text="↻ Scan again", style="Action.TButton", command=self.start)
+        self.again.pack(side="left", padx=4)
         self.footer()
+        self.after(300, self.start)
 
-    def log(self, msg: str) -> None:
-        self.text.insert("end", msg + "\n")
-        self.text.see("end")
+    def start(self) -> None:
+        self.again.configure(state="disabled")
+        self.banner.configure(text="Checking...", fg=YELLOW)
+        self.sub.configure(text=f"Scanning for {self.WHAT}, about 10 seconds...")
+        self.listbox.delete(0, "end")
 
-    def scan(self) -> None:
-        if not which("nmcli"):
-            self.log("nmcli not found (NetworkManager).")
+        def worker() -> None:
+            try:
+                card, items, detail = self.probe()
+            except Exception as e:
+                card, items, detail = None, [], f"error: {e}"
+            try:
+                self.after(0, lambda: self.show(card, items, detail))
+            except Exception:
+                pass  # window closed during the scan
+        threading.Thread(target=worker, daemon=True).start()
+
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
+        raise NotImplementedError
+
+    def show(self, card: Optional[str], items: List[str], detail: str) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
             return
-        self.log("--- nmcli device status ---")
-        self.log(run_cmd(["nmcli", "device", "status"]))
-        self.log("\n--- scan ---")
-        run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
-        time.sleep(1)
-        self.log(run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,CHAN,SECURITY",
-                          "dev", "wifi", "list"], timeout=12))
+        self.again.configure(state="normal")
+        for it in items:
+            self.listbox.insert("end", "  " + it)
+        if card is None:
+            self.banner.configure(text=f"✕  NO {self.TITLE.upper()} CARD FOUND", fg=RED)
+            self.sub.configure(text=detail or "The card is missing, disabled in BIOS, or has no driver. Press FAIL.")
+        elif items:
+            self.banner.configure(text=f"✓  {self.TITLE.upper()} WORKS — {len(items)} found", fg=GREEN)
+            self.sub.configure(text=f"{card}.  Press PASS.")
+        else:
+            self.banner.configure(text=f"?  CARD FOUND, NOTHING NEARBY", fg=YELLOW)
+            self.sub.configure(text=self.EMPTY or f"Card: {card}. Turn on a phone's hotspot / Bluetooth "
+                                    "and press Scan again.")
+            self.listbox.insert("end", "  (nothing found yet)")
+        bb(f"{self.TITLE.lower()}_scan", card=card, found=len(items), detail=detail[:1500])
 
-    def ping(self) -> None:
-        self.log("\n--- ping 1.1.1.1 ---")
-        self.log(run_cmd(["ping", "-c", "3", "-W", "2", "1.1.1.1"], timeout=12))
+
+class WifiTestWindow(RadioTestWindow):
+    TITLE = "Wi-Fi"
+    WHAT = "Wi-Fi networks"
+
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
+        run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
+        ifaces = re.findall(r"Interface\s+(\S+)", run_cmd(["iw", "dev"], timeout=5))
+        if not ifaces:
+            return None, [], run_cmd(["rfkill", "list"], timeout=5)
+        card = "Wi-Fi card " + ", ".join(ifaces)
+        nets: Dict[str, int] = {}
+        status = ""
+        if which("nmcli"):
+            run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+            status = run_cmd(["nmcli", "device", "status"])
+            run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
+            time.sleep(3)
+            for line in run_cmd(["nmcli", "-t", "-f", "SIGNAL,SSID", "dev", "wifi", "list"], timeout=12).splitlines():
+                sig, _, ssid = line.partition(":")
+                ssid = ssid.replace("\\:", ":").strip()
+                if ssid and sig.isdigit():
+                    nets[ssid] = max(nets.get(ssid, 0), int(sig))
+        if not nets:  # NetworkManager could not scan: ask the card directly
+            for ifc in ifaces:
+                run_cmd(["ip", "link", "set", ifc, "up"], timeout=5)
+                out = run_cmd(["iw", "dev", ifc, "scan"], timeout=20)
+                cur = None
+                for line in out.splitlines():
+                    m = re.search(r"signal: (-?[0-9.]+) dBm", line)
+                    if m:
+                        cur = min(100, max(0, 2 * (int(float(m.group(1))) + 100)))
+                    m = re.search(r"SSID: (.+)", line)
+                    if m and m.group(1).strip():
+                        nets[m.group(1).strip()] = max(nets.get(m.group(1).strip(), 0), cur or 0)
+        items = [f"{name}    {'▂▄▆█'[:max(1, min(4, sig // 25 + 1))]}  {sig}%"
+                 for name, sig in sorted(nets.items(), key=lambda kv: -kv[1])]
+        return card, items, status
 
 
-class BluetoothTestWindow(TestWindow):
-    def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Bluetooth Test", "860x620")
-        self.header("BLUETOOTH TEST", "Show the controller and scan for nearby devices.")
-        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
-                            font=("DejaVu Sans Mono", 10), wrap="none")
-        self.text.pack(fill="both", expand=True, padx=18, pady=8)
-        row = ttk.Frame(self, padding=(18, 4))
-        row.pack(fill="x")
-        ttk.Button(row, text="Show controller", style="Action.TButton",
-                   command=self.show).pack(side="left", padx=4)
-        ttk.Button(row, text="Scan 8s", style="Action.TButton",
-                   command=self.scan).pack(side="left", padx=4)
-        self.footer()
+class BluetoothTestWindow(RadioTestWindow):
+    TITLE = "Bluetooth"
+    WHAT = "Bluetooth devices"
 
-    def log(self, msg: str) -> None:
-        self.text.insert("end", msg + "\n")
-        self.text.see("end")
-
-    def show(self) -> None:
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
         if not which("bluetoothctl"):
-            self.log("bluetoothctl not found (bluez).")
-            return
+            return None, [], "bluetoothctl not installed"
         run_cmd(["rfkill", "unblock", "bluetooth"], timeout=5)
-        self.log(run_cmd(["bluetoothctl", "show"], timeout=8))
+        show = run_cmd(["bluetoothctl", "show"], timeout=8)
+        m = re.search(r"Controller ([0-9A-F:]{17})", show)
+        if not m:
+            return None, [], show[:400] or run_cmd(["rfkill", "list"], timeout=5)
+        run_cmd(["bluetoothctl", "power", "on"], timeout=6)
+        run_cmd(["bluetoothctl", "--timeout", "10", "scan", "on"], timeout=15)
+        items = []
+        for line in run_cmd(["bluetoothctl", "devices"], timeout=6).splitlines():
+            mm = re.match(r"Device ([0-9A-F:]{17})\s*(.*)", line.strip())
+            if mm:
+                name = mm.group(2).strip()
+                if not name or name.replace("-", ":") == mm.group(1):
+                    name = f"(no name) {mm.group(1)}"
+                items.append(name)
+        items.sort(key=lambda n: n.startswith("(no name)"))
+        return f"Bluetooth card {m.group(1)}", items, show
 
-    def scan(self) -> None:
-        if not which("bluetoothctl"):
-            self.log("bluetoothctl not found (bluez).")
-            return
-        self.log("--- scan on (8s) ---")
-        self.log(run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=12))
 
+class USBTestWindow(RadioTestWindow):
+    """Lists what is plugged into the USB ports by name (like Windows) and
+    read/write-tests any plugged stick.  Field test 9/12: the raw lsusb
+    output needed explaining."""
 
-class USBTestWindow(TestWindow):
-    def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "USB Test", "900x640")
-        self.header("USB TEST", "Plug a USB stick into each port. The R/W test only writes to removable mounts.")
-        self.text = tk.Text(self, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT,
-                            font=("DejaVu Sans Mono", 10))
-        self.text.pack(fill="both", expand=True, padx=18, pady=8)
-        row = ttk.Frame(self, padding=(18, 4))
-        row.pack(fill="x")
-        ttk.Button(row, text="List USB devices", style="Action.TButton",
-                   command=self.list_devices).pack(side="left", padx=4)
-        ttk.Button(row, text="List removable mounts", style="Action.TButton",
-                   command=self.list_mounts).pack(side="left", padx=4)
-        ttk.Button(row, text="R/W test", style="Action.TButton",
-                   command=self.rw_test).pack(side="left", padx=4)
-        self.footer()
+    TITLE = "USB"
+    WHAT = "USB devices"
+    HINT = "Plug a USB mouse or stick into EACH port, one at a time, and press Scan again after each."
+    EMPTY = "Nothing plugged in except this test stick. Plug a mouse or stick and press Scan again."
 
-    def log(self, msg: str) -> None:
-        self.text.insert("end", msg + "\n")
-        self.text.see("end")
+    SKIP = re.compile(r"root hub|Linux Foundation|Bluetooth|Fingerprint|Webcam|Camera|IR Camera|"
+                      r"Integrated|Card Reader|Smart ?Card|ControlVault|WWAN|Touchscreen", re.I)
 
-    def list_devices(self) -> None:
-        self.log("--- lsusb ---")
-        self.log(run_cmd(["lsusb"]) if which("lsusb") else "lsusb not found")
+    def probe(self) -> Tuple[Optional[str], List[str], str]:
+        raw = run_cmd(["lsusb"], timeout=8) if which("lsusb") else ""
+        if not raw.strip():
+            return None, [], "lsusb returned nothing (no USB controller)"
+        items = []
+        for line in raw.splitlines():
+            m = re.match(r"Bus (\d+) Device \d+: ID ([0-9a-f:]+)\s*(.*)", line.strip())
+            if not m:
+                continue
+            name = m.group(3).strip() or f"device {m.group(2)}"
+            if self.SKIP.search(name):
+                continue  # built-in parts, not something plugged into a port
+            items.append(f"{name}   (bus {int(m.group(1))})")
+        rw = self._rw()
+        items += rw
+        hubs = len(re.findall(r"root hub", raw))
+        return f"{hubs} USB controller hubs", items, raw
 
-    def list_mounts(self) -> None:
-        self.log("\n--- removable block devices ---")
-        self.log(run_cmd(["lsblk", "-o", "NAME,RM,RO,TYPE,SIZE,TRAN,MOUNTPOINT"]))
-
-    def rw_test(self) -> None:
-        self.log("\n--- R/W test on removable mounts ---")
+    def _rw(self) -> List[str]:
         data = hw.run_json(["lsblk", "-J", "-o", "NAME,RM,RO,TYPE,MOUNTPOINT,LABEL"], timeout=10)
+        out: List[str] = []
         if not isinstance(data, dict):
-            self.log("Could not read lsblk JSON.")
-            return
-        mounts: List[Tuple[str, str]] = []
+            return out
 
         def walk(node: dict) -> None:
-            if node.get("type") == "part":
-                rm = node.get("rm")
-                ro = node.get("ro")
-                mp = node.get("mountpoint")
-                if rm in (True, 1, "1") and ro not in (True, 1, "1") and mp:
-                    mounts.append((node.get("name", "?"), mp))
-            for child in node.get("children", []) or []:
-                walk(child)
-
+            mp = node.get("mountpoint")
+            if node.get("type") == "part" and node.get("rm") in (True, 1, "1") \
+                    and node.get("ro") not in (True, 1, "1") and mp and not mp.startswith(("/mnt/aether-data", "/run/live")):
+                try:
+                    f = Path(mp) / ".aether_usb_rw_test.tmp"
+                    blob = b"AETHER_TEST_" + os.urandom(4096 - 12)
+                    f.write_bytes(blob)
+                    ok = f.read_bytes() == blob
+                    f.unlink()
+                    out.append(f"{'✓' if ok else '✕'} read/write test on {node.get('label') or node.get('name')}: "
+                               f"{'OK' if ok else 'FAILED'}")
+                except Exception as e:
+                    out.append(f"✕ read/write test on {node.get('name')}: {e}")
+            for c in node.get("children", []) or []:
+                walk(c)
         for n in data.get("blockdevices", []) or []:
             walk(n)
-        if not mounts:
-            self.log("No writable removable partition is mounted. Plug a USB stick and retry.")
-            return
-        for name, mp in mounts:
-            self.log(f"\n* {name} @ {mp}")
-            try:
-                f = Path(mp) / ".aether_usb_rw_test.tmp"
-                blob = b"AETHER_TEST_" + os.urandom(4096 - 12)
-                f.write_bytes(blob)
-                ok = f.read_bytes()[:8] == b"AETHER_T"
-                f.unlink(missing_ok=True)
-                self.log(f"  - R/W: {'OK' if ok else 'FAIL'}")
-            except Exception as e:
-                self.log(f"  - R/W error: {e}")
+        return out
 
 
 class BatteryTestWindow(TestWindow):
@@ -1337,9 +1659,16 @@ class BatteryTestWindow(TestWindow):
         bat = parent.specs.get("battery", {}) or {}
         health = bat.get("health_percent")
         min_h = int(parent.cfg.get("min_battery_health", 70))
+        one = (bat.get("batteries") or [{}])[0]
+        full, design, cyc = one.get("full_wh"), one.get("design_wh"), one.get("cycle_count")
+        calc = (f"Full charge now {full} Wh ÷ design {design} Wh × 100 = {health}%"
+                if full and design and health is not None else "Capacity not reported by the battery")
         lines = [
             f"Health: {health if health is not None else 'N/A'}%",
-            f"Status: {bat.get('summary', 'N/A')}",
+            calc,
+            f"Charge cycles: {cyc}" if cyc else "Charge cycles: not reported by this battery (common on Dell/HP)",
+            f"Charge now: {one.get('charge_percent')}%  ·  {one.get('status') or ''}".rstrip(" ·"),
+            f"Battery: {' '.join(x for x in (one.get('manufacturer'), one.get('model')) if x) or 'N/A'}",
             f"AC adapter: {'Connected' if bat.get('ac_online') else 'Not detected' if bat.get('ac_online') is False else 'Unknown'}",
             "",
             "A healthy used laptop should normally be >= 70%.",
@@ -1393,6 +1722,7 @@ class AetherApp(tk.Tk):
            screen=f"{sw}x{sh}", root=is_root(), uptime_s=uptime, technician=cfg.get("technician", ""),
            upload=bool(cfg.get("upload_enabled")), token_set=bool(str(cfg.get("api_token") or "").strip()),
            cmdline=Path("/proc/cmdline").read_text().strip() if Path("/proc/cmdline").exists() else "")
+        wifi_autoconnect(cfg)
         self.report_callback_exception = lambda et, ev, tb: bb(
             "tk_exception", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
         self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -1504,6 +1834,13 @@ class AetherApp(tk.Tk):
         self.reboot_btn = ttk.Button(steps_card, text=f"Reboot → {self.cfg.get('windows_label', 'Windows')}",
                                      style="Skip.TButton", command=self.reboot)
         self.reboot_btn.pack(fill="x", pady=3)
+        # Field test 9/12: a way out without holding the power button.
+        exit_row = ttk.Frame(steps_card, style="Card.TFrame")
+        exit_row.pack(fill="x", pady=3)
+        ttk.Button(exit_row, text="⏻ Shut down", style="Fail.TButton",
+                   command=lambda: self.power("poweroff")).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(exit_row, text="↻ Restart", style="Skip.TButton",
+                   command=lambda: self.power("reboot")).pack(side="left", fill="x", expand=True, padx=(2, 0))
 
         # right card
         right = ttk.Frame(body, style="Card.TFrame", padding=12)
@@ -1681,8 +2018,10 @@ class AetherApp(tk.Tk):
                 window = KeyboardTestWindow(self)
             elif key == "Touchpad":
                 window = TouchpadTestWindow(self)
-            elif key == "Speakers/Mic":
-                window = AudioTestWindow(self)
+            elif key == "Speakers":
+                window = AudioTestWindow(self, "speakers")
+            elif key == "Microphone":
+                window = AudioTestWindow(self, "mic")
             elif key == "Webcam":
                 window = WebcamTestWindow(self)
             elif key == "Wi-Fi":
@@ -1929,7 +2268,7 @@ class AetherApp(tk.Tk):
         self.specs = demo_specs()
         self.results = {
             "LCD": "Passed", "Keyboard": "Passed", "Touchpad": "Passed",
-            "Speakers/Mic": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
+            "Speakers": "Passed", "Microphone": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
             "Bluetooth": "Passed", "USB": "Passed", "Battery": "Passed",
         }
         self.device_label.configure(text="DEMO · HP EliteBook 840 G8 · SN DEMO1234")
@@ -1981,6 +2320,46 @@ class AetherApp(tk.Tk):
             except Exception as e:
                 self._log(f"Reboot failed: {e}", "bad")
         ttk.Button(row, text="Reboot now", style="Fail.TButton", command=do).pack(side="left", padx=6)
+
+    def power(self, action: str) -> None:
+        """Shut down or restart cleanly: saves the report files to the USB
+        (sync) first, so nothing is lost the way it can be with the power key."""
+        win = tk.Toplevel(self)
+        win.title("Shut down" if action == "poweroff" else "Restart")
+        win.configure(bg=BG)
+        win.geometry("520x230")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        title = "SHUT DOWN THE LAPTOP?" if action == "poweroff" else "RESTART THE LAPTOP?"
+        ttk.Label(win, text=title, style="TestTitle.TLabel").pack(pady=(18, 6))
+        unfinished = self.running and not self.report
+        ttk.Label(win, text=("The intake is NOT finished — its results will be lost.\n" if unfinished else
+                             "The report is saved on the USB.\n") +
+                  ("You can unplug the USB after the screen turns off." if action == "poweroff"
+                   else "Leave the USB in to start Aether again, or unplug it to start Windows."),
+                  style="Sub.TLabel", justify="center").pack()
+        row = ttk.Frame(win)
+        row.pack(pady=18)
+        ttk.Button(row, text="Cancel", style="Skip.TButton", command=win.destroy).pack(side="left", padx=6)
+
+        def do() -> None:
+            win.destroy()
+            bb("power", action=action, unfinished=unfinished)
+            self._log("Shutting down..." if action == "poweroff" else "Restarting...", "warn")
+            try:
+                os.sync()
+            except Exception:
+                pass
+            try:
+                subprocess.Popen(["systemctl", action], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                self._log(f"{action} failed: {e}", "bad")
+        ttk.Button(row, text="Shut down now" if action == "poweroff" else "Restart now",
+                   style="Fail.TButton", command=do).pack(side="left", padx=6)
 
     def on_close(self) -> None:
         self.closed = True

@@ -395,13 +395,24 @@ def storage_info() -> Dict[str, Any]:
                 "health": smart.get("health", "N/A"),
             })
 
-    # If lsblk is missing, fall back to /sys/block
-    if not disks:
+    # If lsblk is missing, fall back to /sys/block.  Apply the same filters as
+    # above: on 9/12 a Latitude 7410 with no visible NVMe listed the Ventoy USB
+    # and its 570 MB partition map as "disks" here.
+    if not disks and not isinstance(data, dict):
         for d in sorted(Path("/sys/block").glob("*")):
             name = d.name
-            if name.startswith(("loop", "ram", "zram", "sr", "fd")):
+            if name.startswith(("loop", "ram", "zram", "sr", "fd", "dm-", "md", "nbd", "mmcblk0boot")):
                 continue
+            if read_int(d / "removable") == 1:
+                continue
+            try:
+                if "/usb" in str(d.resolve()):
+                    continue
+            except Exception:
+                pass
             size = read_int(d / "size") or 0
+            if size * 512 < 8 * 1024 ** 3:
+                continue
             model = read_text(d / "device/model")
             serial = read_text(d / "device/serial")
             rota = read_int(d / "queue/rotational")
@@ -429,14 +440,35 @@ def storage_info() -> Dict[str, Any]:
             label += f" ({d['model']})"
         summary_parts.append(label)
 
+    hidden = "" if disks else _hidden_disk_reason()
     return {
         "disks": disks,
+        "hidden_reason": hidden,
+        # which path produced the list (lsblk failed on the 9/12 7410 and the
+        # sysfs fallback ran); the raw lsblk answer helps find out why
+        "source": "lsblk" if isinstance(data, dict) else "sysfs",
+        "lsblk_error": "" if isinstance(data, dict) else run(["lsblk", "-J", "-b", "-o",
+                       "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN,RM,MOUNTPOINT"], timeout=10)[:300] or "no output",
         "total_bytes": total,
         "total": human_bytes(total),
         "summary": " + ".join(summary_parts) if summary_parts else "N/A",
         "health": "Passed" if disks and all(d["health"] in ("PASSED", "OK") for d in disks) else
                   ("Failed" if any(d["health"] == "FAILED" for d in disks) else "Warning"),
     }
+
+
+def _hidden_disk_reason() -> str:
+    """Explain an empty disk list.  Intel RST "RAID On" (common on Dell
+    7th-10th gen) hides NVMe drives from Linux; the kernel says so."""
+    log = run(["dmesg"], timeout=6)
+    if re.search(r"remapped NVMe|RAID to AHCI", log, re.I):
+        return "RAID_RST"
+    pci = run(["lspci", "-nn"], timeout=6) if has_tool("lspci") else ""
+    if re.search(r"RAID bus controller", pci, re.I):
+        return "RAID_RST"
+    if re.search(r"Volume Management Device|\bVMD\b", pci, re.I) and not Path("/sys/bus/pci/drivers/vmd").exists():
+        return "VMD"
+    return "NONE"
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +670,9 @@ def battery_info() -> Dict[str, Any]:
     bits = []
     if health is not None:
         bits.append(f"{health}% health")
-    if b.get("cycle_count") is not None:
+    # Many Dell/HP batteries report cycle_count 0 to Linux; 0 cycles on a worn
+    # battery is "not reported", not "new" (field test 9/12, 7410 at 44%).
+    if b.get("cycle_count"):
         bits.append(f'{b["cycle_count"]} cycles')
     if b.get("design_wh"):
         bits.append(f'{b.get("full_wh") or 0:.1f}/{b["design_wh"]:.1f} Wh')
