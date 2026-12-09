@@ -189,7 +189,9 @@ $work = Split-Path -Parent $ventoyExe.FullName
 Push-Location $work
 try {
     Remove-Item (Join-Path $work "cli_done.txt") -Force -ErrorAction SilentlyContinue
-    $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$($targetDisk.Number)")
+    # /S = Secure Boot support: without it Ventoy will not start on laptops with
+    # Secure Boot on (most Dell/HP/Lenovo).  First boot then asks to "Enroll key" once.
+    $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$($targetDisk.Number)", "/S")
     Write-Host "  Running: Ventoy2Disk.exe $($vArgs -join ' ')" -ForegroundColor Gray
     $p = Start-Process -FilePath $ventoyExe.FullName -ArgumentList $vArgs -WorkingDirectory $work -Wait -PassThru -NoNewWindow
     Start-Sleep -Seconds 2

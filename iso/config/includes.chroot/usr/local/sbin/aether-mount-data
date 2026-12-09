@@ -22,6 +22,23 @@ try_mount() {
   return 1
 }
 
+# 0) GRUB2-mode boots (findiso) already have the USB partition mounted
+#    read-only by live-boot.  A second rw mount of the same device fails, so
+#    remount that one rw and bind it here.
+for m in /run/live/findiso /run/live/medium; do
+  if mountpoint -q "$m" 2>/dev/null && [ -f "$m/aether_config.json" -o -d "$m/ventoy" ]; then
+    mount -o remount,rw "$m" 2>/dev/null || true
+    if touch "$m/.aether_w" 2>/dev/null; then
+      rm -f "$m/.aether_w"
+      mount --bind "$m" "$TARGET" && {
+        log "bound $m (remounted rw)"
+        echo "$TARGET" >/run/aether/data_dir
+        exit 0
+      }
+    fi
+  fi
+done
+
 # 1) Ventoy / Aether labelled partition.
 for label in Ventoy AETHER-DATA AETHER PZ-DATA; do
   dev="/dev/disk/by-label/$label"
