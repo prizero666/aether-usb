@@ -54,7 +54,7 @@ X-Aether-Id: AETH-20261208-153000-ABC123
   },
   "tests": {
     "LCD": "Passed", "Keyboard": "Passed", "Touchpad": "Passed",
-    "Speakers/Mic": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
+    "Speakers": "Passed", "Microphone": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
     "Bluetooth": "Passed", "USB": "Passed", "Battery": "Passed"
   },
   "score": 100,

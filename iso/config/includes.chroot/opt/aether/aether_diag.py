@@ -88,7 +88,8 @@ STEP_ORDER = [
     ("LCD", "LCD / Screen", True),
     ("Keyboard", "Keyboard", True),
     ("Touchpad", "Touchpad", True),
-    ("Speakers/Mic", "Speakers & Microphone", False),
+    ("Speakers", "Speakers", False),
+    ("Microphone", "Microphone", False),
     ("Webcam", "Webcam", False),
     ("Wi-Fi", "Wi-Fi", False),
     ("Bluetooth", "Bluetooth", False),
@@ -316,7 +317,14 @@ def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, 
     storage = specs.get("storage", {}) or {}
     if "disks" in storage and not storage.get("disks"):
         score -= 30
-        notes.append("No internal disk found (removed, dead, or hidden by RAID/RST in BIOS)")
+        why = storage.get("hidden_reason")
+        if why == "RAID_RST":
+            notes.append("No disk visible: BIOS storage mode is RAID On (Intel RST). "
+                         "Switch SATA/NVMe Operation to AHCI for the test, then set it back")
+        elif why == "VMD":
+            notes.append("No disk visible: Intel VMD is on in BIOS. Turn VMD off for the test, then back on")
+        else:
+            notes.append("No internal disk found (removed, dead, or hidden by RAID/RST in BIOS)")
     elif storage.get("health") == "Failed":
         score -= 30
         notes.append("SMART health failed")
@@ -944,33 +952,164 @@ class KeyboardTestWindow(TestWindow):
 # ---------------------------------------------------------------------------
 
 class TouchpadTestWindow(TestWindow):
+    """Checklist of touchpad actions.  Clicks and two-finger scroll come from
+    X11; pinch and swipe come from `libinput debug-events` (we run as root),
+    because X11 core events have no pinch."""
+
+    ITEMS = [
+        ("move", "Move the pointer", True),
+        ("left", "Left click / one-finger tap", True),
+        ("right", "Right click / two-finger tap", True),
+        ("scroll_v", "Two-finger scroll up AND down", True),
+        ("scroll_h", "Two-finger scroll left / right", False),
+        ("zoom_in", "Pinch: zoom in (fingers apart)", False),
+        ("zoom_out", "Pinch: zoom out (fingers together)", False),
+        ("swipe", "Three/four-finger swipe", False),
+    ]
+
     def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Touchpad Test", "860x600")
-        self.header("TOUCHPAD TEST", "Move one finger inside the box, then tap/click. "
-                                     "Draw a circle to prove movement.")
+        super().__init__(parent, "Touchpad Test", "900x640")
+        self.header("TOUCHPAD TEST", "Do every action below on the touchpad. Each line turns green when detected.")
         info = parent.specs.get("inputs", {}).get("touchpad", "Unknown") if parent.specs else "Unknown"
         ttk.Label(self, text=f"Detected device: {info}", style="Muted.TLabel").pack(anchor="w", padx=18)
-        self.canvas = tk.Canvas(self, bg=BG2, highlightbackground=BG3, highlightthickness=2)
-        self.canvas.pack(fill="both", expand=True, padx=18, pady=12)
-        self.canvas.create_text(430, 60, text="Draw here", fill=MUTED, font=(FONT, 16))
-        self.points = 0
-        self.max_dist = 0.0
-        self.last = None
-        self.canvas.bind("<B1-Motion>", self.on_move)
-        self.canvas.bind("<Button-1>", self.on_move)
+        body = ttk.Frame(self, padding=(18, 8))
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="y", padx=(0, 12))
+        self.done: Dict[str, bool] = {}
+        self.rows: Dict[str, tk.Label] = {}
+        for key, text, req in self.ITEMS:
+            lab = tk.Label(left, text=f"○  {text}" + ("" if req else "  (if supported)"),
+                           bg=BG, fg=MUTED, font=(FONT, 12), anchor="w")
+            lab.pack(fill="x", pady=3)
+            self.rows[key] = lab
+        self.canvas = tk.Canvas(body, bg=BG2, highlightbackground=BG3, highlightthickness=2)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.create_text(20, 20, anchor="nw", fill=MUTED, font=(FONT, 13),
+                                text="Do the actions here")
+        self._scroll_seen = set()
+        self._last = None
+        self._moved = 0.0
+        for seq in ("<Motion>", "<B1-Motion>"):
+            self.canvas.bind(seq, self.on_move)
+        self.canvas.bind("<Button-1>", lambda e: self._tick("left", e))
+        self.canvas.bind("<Button-3>", lambda e: self._tick("right", e))
+        self.canvas.bind("<Button-2>", lambda e: self._tick("right", e))
+        self.canvas.bind("<Button-4>", lambda e: self._scroll("up"))
+        self.canvas.bind("<Button-5>", lambda e: self._scroll("down"))
+        for btn, d in ((6, "left"), (7, "right")):
+            try:  # not every Tk build accepts buttons > 5
+                self.canvas.bind(f"<Button-{btn}>", lambda e, d=d: self._scroll(d))
+            except tk.TclError:
+                pass
+        self.canvas.bind("<Shift-Button-4>", lambda e: self._scroll("left"))
+        self.canvas.bind("<Shift-Button-5>", lambda e: self._scroll("right"))
         self.status = ttk.Label(self, text="Waiting for touchpad input...", style="Muted.TLabel")
         self.status.pack(anchor="w", padx=18)
         self.footer()
+        self.proc: Optional[subprocess.Popen] = None
+        self._q: "queue.Queue[str]" = queue.Queue()
+        self._start_gestures()
+        self.after(150, self._poll)
 
+    # ---- X11 side
     def on_move(self, event: tk.Event) -> None:
-        self.points += 1
-        if self.last:
-            d = ((event.x - self.last[0]) ** 2 + (event.y - self.last[1]) ** 2) ** 0.5
-            self.max_dist += d
-        self.last = (event.x, event.y)
-        self.canvas.create_oval(event.x - 3, event.y - 3, event.x + 3, event.y + 3,
-                                fill=BRAND, outline="")
-        self.status.configure(text=f"Movement detected: {int(self.max_dist)} px")
+        if self._last:
+            self._moved += ((event.x - self._last[0]) ** 2 + (event.y - self._last[1]) ** 2) ** 0.5
+        self._last = (event.x, event.y)
+        if event.state & 0x100:
+            self.canvas.create_oval(event.x - 3, event.y - 3, event.x + 3, event.y + 3, fill=BRAND, outline="")
+        if self._moved > 300:
+            self._tick("move")
+
+    def _tick(self, key: str, event: Optional[tk.Event] = None) -> None:
+        if event is not None:
+            col = GREEN if key == "left" else BLUE
+            self.canvas.create_oval(event.x - 9, event.y - 9, event.x + 9, event.y + 9, outline=col, width=3)
+        if self.done.get(key):
+            return
+        self.done[key] = True
+        text = next(t for k, t, _ in self.ITEMS if k == key)
+        self.rows[key].configure(text=f"✓  {text}", fg=GREEN)
+        bb("touchpad_action", action=key)
+        need = [k for k, _, r in self.ITEMS if r and not self.done.get(k)]
+        self.status.configure(text="All basic actions work. Press PASS." if not need
+                              else f"Still needed: {', '.join(need)}")
+
+    def _scroll(self, d: str) -> None:
+        self._scroll_seen.add(d)
+        if {"up", "down"} <= self._scroll_seen:
+            self._tick("scroll_v")
+        if self._scroll_seen & {"left", "right"}:
+            self._tick("scroll_h")
+
+    # ---- libinput side (pinch / swipe / finger scroll)
+    def _start_gestures(self) -> None:
+        if not which("libinput"):
+            bb("touchpad_libinput_missing")
+            return
+        cmd = ["libinput", "debug-events"]
+        if which("stdbuf"):
+            cmd = ["stdbuf", "-oL"] + cmd
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True, bufsize=1)
+        except Exception as e:
+            bb("touchpad_libinput_error", error=str(e))
+            return
+
+        def reader() -> None:
+            try:
+                for line in self.proc.stdout:  # type: ignore[union-attr]
+                    if "GESTURE_" in line or "SCROLL_FINGER" in line:
+                        self._q.put(line)
+            except Exception:
+                pass
+        threading.Thread(target=reader, daemon=True).start()
+
+    _SCALE = re.compile(r"\)\s+([0-9]+\.[0-9]+)\s+@")
+
+    def _poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        pinch_scale = getattr(self, "_pinch_scale", None)
+        while True:
+            try:
+                line = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if "GESTURE_PINCH_UPDATE" in line:
+                m = self._SCALE.search(line)
+                if m:
+                    pinch_scale = float(m.group(1))
+            elif "GESTURE_PINCH_END" in line:
+                if pinch_scale:
+                    if pinch_scale > 1.12:
+                        self._tick("zoom_in")
+                    elif pinch_scale < 0.9:
+                        self._tick("zoom_out")
+                pinch_scale = None
+            elif "GESTURE_SWIPE_BEGIN" in line:
+                self._tick("swipe")
+            elif "POINTER_SCROLL_FINGER" in line:
+                m = re.search(r"vert\s+(-?[0-9.]+)", line)
+                if m and float(m.group(1)) != 0:
+                    self._scroll("up" if float(m.group(1)) < 0 else "down")
+                m = re.search(r"horiz\s+(-?[0-9.]+)", line)
+                if m and float(m.group(1)) != 0:
+                    self._scroll("left" if float(m.group(1)) < 0 else "right")
+        self._pinch_scale = pinch_scale
+        self.after(100, self._poll)
+
+    def finish(self, result: str) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        missing = [k for k, _, _ in self.ITEMS if not self.done.get(k)]
+        bb("touchpad_result", result=result, done=sorted(self.done), missing=missing)
+        super().finish(result)
 
 
 # ---------------------------------------------------------------------------
@@ -978,10 +1117,18 @@ class TouchpadTestWindow(TestWindow):
 # ---------------------------------------------------------------------------
 
 class AudioTestWindow(TestWindow):
-    def __init__(self, parent: "AetherApp"):
-        super().__init__(parent, "Audio Test", "780x560")
+    """mode="speakers": tone left then right.  mode="mic": record 3 s, show
+    the level, play it back.  Separate tests so a laptop with good speakers
+    and a dead mic is reported correctly (field test 9/12, Latitude 7410)."""
+
+    def __init__(self, parent: "AetherApp", mode: str = "speakers"):
+        self.mode = mode
+        super().__init__(parent, "Speakers Test" if mode == "speakers" else "Microphone Test", "780x560")
         self.parent = parent
-        self.header("SPEAKERS & MICROPHONE", "Play the tone, then record 3 seconds and play it back.")
+        if mode == "speakers":
+            self.header("SPEAKERS TEST", "Play the tone: you should hear the LEFT speaker, then the RIGHT one.")
+        else:
+            self.header("MICROPHONE TEST", "Press Record and talk for 3 seconds, then play it back.")
         self.wav_path = parent.report_dir / "mic_test.wav"
         self.tone_path = parent.report_dir / "tone_test.wav"
         self._make_tone()
@@ -990,14 +1137,17 @@ class AudioTestWindow(TestWindow):
         self.status.pack(anchor="w", padx=18, pady=8)
         row = ttk.Frame(self, padding=(18, 4))
         row.pack(fill="x")
-        ttk.Button(row, text="▶ Play test tone", style="Action.TButton",
-                   command=self.play_tone).pack(side="left", padx=4)
-        ttk.Button(row, text="● Record 3s", style="Action.TButton",
-                   command=self.record).pack(side="left", padx=4)
-        ttk.Button(row, text="▶ Play recording", style="Action.TButton",
-                   command=self.play_recording).pack(side="left", padx=4)
+        if mode == "speakers":
+            ttk.Button(row, text="▶ Play test tone (left → right)", style="Action.TButton",
+                       command=self.play_tone).pack(side="left", padx=4)
+        else:
+            ttk.Button(row, text="● Record 3s", style="Action.TButton",
+                       command=self.record).pack(side="left", padx=4)
+            ttk.Button(row, text="▶ Play recording", style="Action.TButton",
+                       command=self.play_recording).pack(side="left", padx=4)
         self.level = ttk.Progressbar(self, maximum=100)
-        self.level.pack(fill="x", padx=18, pady=12)
+        if mode == "mic":
+            self.level.pack(fill="x", padx=18, pady=12)
         self.footer()
 
     def _make_tone(self) -> None:
@@ -1067,6 +1217,7 @@ class AudioTestWindow(TestWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _record_done(self, pct: int) -> None:
+        bb("mic_level", level=pct)
         self.level["value"] = pct
         if pct >= 2:
             self.status.configure(text=f"Recording OK — signal level {pct}%. Play it back to confirm.")
@@ -1706,8 +1857,10 @@ class AetherApp(tk.Tk):
                 window = KeyboardTestWindow(self)
             elif key == "Touchpad":
                 window = TouchpadTestWindow(self)
-            elif key == "Speakers/Mic":
-                window = AudioTestWindow(self)
+            elif key == "Speakers":
+                window = AudioTestWindow(self, "speakers")
+            elif key == "Microphone":
+                window = AudioTestWindow(self, "mic")
             elif key == "Webcam":
                 window = WebcamTestWindow(self)
             elif key == "Wi-Fi":
@@ -1954,7 +2107,7 @@ class AetherApp(tk.Tk):
         self.specs = demo_specs()
         self.results = {
             "LCD": "Passed", "Keyboard": "Passed", "Touchpad": "Passed",
-            "Speakers/Mic": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
+            "Speakers": "Passed", "Microphone": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
             "Bluetooth": "Passed", "USB": "Passed", "Battery": "Passed",
         }
         self.device_label.configure(text="DEMO · HP EliteBook 840 G8 · SN DEMO1234")
