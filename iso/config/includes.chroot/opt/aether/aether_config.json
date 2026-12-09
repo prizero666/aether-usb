@@ -20,5 +20,7 @@
   "windows_label": "Windows 11",
   "reboot_command": "systemctl reboot",
   "notes": "",
-  "windows_edition": "Windows 11 Pro"
+  "windows_edition": "Windows 11 Pro",
+  "wifi_ssid": "",
+  "wifi_password": ""
 }

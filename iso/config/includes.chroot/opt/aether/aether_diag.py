@@ -118,7 +118,34 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "windows_label": "Windows 11",
     "reboot_command": "systemctl reboot",
     "notes": "",
+    # Store Wi-Fi: Aether joins it at start so the report uploads by itself.
+    "wifi_ssid": "",
+    "wifi_password": "",
 }
+
+
+def wifi_autoconnect(cfg: Dict[str, Any]) -> None:
+    ssid = str(cfg.get("wifi_ssid") or "").strip()
+    if not ssid or not which("nmcli"):
+        return
+
+    def worker() -> None:
+        run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
+        run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+        out = ""
+        for attempt in range(6):  # the card can take a while to come up after boot
+            time.sleep(5)
+            run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
+            cmd = ["nmcli", "--wait", "25", "dev", "wifi", "connect", ssid]
+            pw = str(cfg.get("wifi_password") or "")
+            if pw:
+                cmd += ["password", pw]
+            out = run_cmd(cmd, timeout=35)
+            if "successfully" in out.lower():
+                bb("wifi_autoconnect", ok=True, attempt=attempt + 1)
+                return
+        bb("wifi_autoconnect", ok=False, error=out[-300:])
+    threading.Thread(target=worker, daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +434,10 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
     return report
 
 
+QR_TEST_CODES = {"LCD": "lcd", "Keyboard": "kb", "Touchpad": "tp", "Speakers": "spk", "Microphone": "mic",
+                 "Webcam": "cam", "Wi-Fi": "wifi", "Bluetooth": "bt", "USB": "usb", "Battery": "bat"}
+
+
 def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     d = report.get("device", {})
     s = report.get("specs", {})
@@ -426,7 +457,17 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "grade": report.get("grade"),
         "score": report.get("score"),
         "verdict": report.get("verdict"),
+        # Test results ride in the QR too, so the intake system gets them even
+        # when the laptop has no internet to upload (field test 9/12).
+        "t": {QR_TEST_CODES.get(k, k): (str(v)[:1] or "?") for k, v in (report.get("tests") or {}).items()},
+        "disk": s.get("storage", {}).get("hidden_reason") or None,
+        "bfull": (s.get("battery", {}).get("batteries") or [{}])[0].get("full_wh"),
+        "bdes": (s.get("battery", {}).get("batteries") or [{}])[0].get("design_wh"),
+        "bcyc": (s.get("battery", {}).get("batteries") or [{}])[0].get("cycle_count") or None,
+        "kbl": s.get("inputs", {}).get("keyboard_backlight"),
+        "touch": s.get("inputs", {}).get("touchscreen"),
     }
+    payload = {k: v for k, v in payload.items() if v not in (None, "", {})}
     js = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     base = str(cfg.get("qr_base_url") or "").strip()
     if base:
@@ -1672,6 +1713,7 @@ class AetherApp(tk.Tk):
            screen=f"{sw}x{sh}", root=is_root(), uptime_s=uptime, technician=cfg.get("technician", ""),
            upload=bool(cfg.get("upload_enabled")), token_set=bool(str(cfg.get("api_token") or "").strip()),
            cmdline=Path("/proc/cmdline").read_text().strip() if Path("/proc/cmdline").exists() else "")
+        wifi_autoconnect(cfg)
         self.report_callback_exception = lambda et, ev, tb: bb(
             "tk_exception", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
         self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
