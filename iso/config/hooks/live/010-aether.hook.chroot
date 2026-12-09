@@ -57,6 +57,7 @@ EOF
 # Make sure the app and helpers are executable.
 chmod 0755 /usr/local/sbin/aether-mount-data 2>/dev/null || true
 chmod 0755 /usr/local/sbin/aether-collect-logs 2>/dev/null || true
+chmod 0755 /usr/local/sbin/aether-blackbox 2>/dev/null || true
 chmod 0755 /root/.xinitrc 2>/dev/null || true
 chmod 0755 /root/.config/openbox/autostart 2>/dev/null || true
 chmod 0755 /opt/aether/aether_diag.py 2>/dev/null || true

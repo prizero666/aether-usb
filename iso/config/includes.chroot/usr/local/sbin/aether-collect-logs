@@ -36,5 +36,20 @@ copy_once() {
 }
 
 if [ "${1:-}" = "once" ]; then copy_once; exit 0; fi
-for _ in $(seq 1 10); do sleep 30; copy_once; done
+for n in $(seq 1 10); do
+  sleep 30; copy_once
+  if [ "$n" = 2 ]; then
+    # one boot summary per boot in the black box (60 s after boot)
+    /usr/local/sbin/aether-blackbox boot_check \
+      "uptime_s=$(cut -d' ' -f1 /proc/uptime)" \
+      "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')" \
+      "tty1_user=$(who | awk '$2=="tty1"{print $1}')" \
+      "x_running=$(pgrep -x Xorg >/dev/null && echo yes || echo no)" \
+      "app_running=$(pgrep -f aether_diag.py >/dev/null && echo yes || echo no)" \
+      "login_failures=$(journalctl -b --no-pager 2>/dev/null | grep -c 'could not identify user')" \
+      "data_dir=$(cat /run/aether/data_dir 2>/dev/null)" \
+      "gpu=$(lspci 2>/dev/null | grep -Ei 'vga|3d|display' | tr '\n' ';')" \
+      "drm=$(ls /sys/class/drm 2>/dev/null | tr '\n' ' ')" >/dev/null 2>&1 || true
+  fi
+done
 exit 0

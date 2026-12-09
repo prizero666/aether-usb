@@ -1,0 +1,16 @@
+#!/bin/bash
+# Black box from the shell side (boot, X): one JSON line in the same file the
+# app writes: <USB>/Aether_Reports/blackbox.jsonl.  Usage: aether-blackbox KIND [key=value ...]
+kind="${1:-event}"; shift || true
+base="$(cat /run/aether/data_dir 2>/dev/null || echo /root/Aether_Reports)"
+case "$base" in */Aether_Reports) dir="$base" ;; *) dir="$base/Aether_Reports" ;; esac
+mkdir -p "$dir" 2>/dev/null || dir=/root/Aether_Reports
+boot="$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null || echo noboot)"
+line="{\"t\":\"$(date +%Y-%m-%dT%H:%M:%S)\",\"boot\":\"$boot\",\"kind\":\"$kind\""
+for kv in "$@"; do
+  k="${kv%%=*}"; v="${kv#*=}"
+  v="$(printf '%s' "$v" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-1500)"
+  line="$line,\"$k\":\"$v\""
+done
+echo "$line}" >> "$dir/blackbox.jsonl"
+sync
