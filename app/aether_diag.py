@@ -91,6 +91,9 @@ STEP_ORDER = [
     ("Speakers", "Speakers", False),
     ("Microphone", "Microphone", False),
     ("Webcam", "Webcam", False),
+    ("FaceIR", "Face / IR camera", False),
+    ("Fingerprint", "Fingerprint reader", False),
+    ("Touchscreen", "Touchscreen", False),
     ("Wi-Fi", "Wi-Fi", False),
     ("Bluetooth", "Bluetooth", False),
     ("USB", "USB ports", False),
@@ -435,7 +438,8 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
 
 
 QR_TEST_CODES = {"LCD": "lcd", "Keyboard": "kb", "Touchpad": "tp", "Speakers": "spk", "Microphone": "mic",
-                 "Webcam": "cam", "Wi-Fi": "wifi", "Bluetooth": "bt", "USB": "usb", "Battery": "bat"}
+                 "Webcam": "cam", "FaceIR": "ir", "Fingerprint": "fp", "Touchscreen": "ts",
+                 "Wi-Fi": "wifi", "Bluetooth": "bt", "USB": "usb", "Battery": "bat"}
 
 
 def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
@@ -465,6 +469,9 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "bdes": (s.get("battery", {}).get("batteries") or [{}])[0].get("design_wh"),
         "bcyc": (s.get("battery", {}).get("batteries") or [{}])[0].get("cycle_count") or None,
         "kbl": s.get("inputs", {}).get("keyboard_backlight"),
+        "tn": report.get("test_notes") or None,
+        "fpr": s.get("inputs", {}).get("fingerprint") or None,
+        "irc": s.get("radios", {}).get("ir_camera") or None,
         "touch": s.get("inputs", {}).get("touchscreen"),
     }
     payload = {k: v for k, v in payload.items() if v not in (None, "", {})}
@@ -1167,20 +1174,37 @@ class AudioTestWindow(TestWindow):
         super().__init__(parent, "Speakers Test" if mode == "speakers" else "Microphone Test", "780x560")
         self.parent = parent
         if mode == "speakers":
-            self.header("SPEAKERS TEST", "Play the tone: you should hear the LEFT speaker, then the RIGHT one.")
+            self.header("SPEAKERS TEST", "Play each side. Tick a box if that speaker is silent, crackles or is weak.")
         else:
             self.header("MICROPHONE TEST", "Press Record and talk for 3 seconds, then play it back.")
         self.wav_path = parent.report_dir / "mic_test.wav"
         self.tone_path = parent.report_dir / "tone_test.wav"
+        self.tone_l = parent.report_dir / "tone_left.wav"
+        self.tone_r = parent.report_dir / "tone_right.wav"
         self._make_tone()
+        self._make_tone(self.tone_l, "L")
+        self._make_tone(self.tone_r, "R")
         self.proc: Optional[subprocess.Popen] = None
         self.status = ttk.Label(self, text="Ready.", style="SpecValue.TLabel")
         self.status.pack(anchor="w", padx=18, pady=8)
         row = ttk.Frame(self, padding=(18, 4))
         row.pack(fill="x")
         if mode == "speakers":
-            ttk.Button(row, text="▶ Play test tone (left → right)", style="Action.TButton",
+            ttk.Button(row, text="◀ LEFT speaker", style="Action.TButton",
+                       command=lambda: self.play_tone(self.tone_l, "LEFT")).pack(side="left", padx=4)
+            ttk.Button(row, text="RIGHT speaker ▶", style="Action.TButton",
+                       command=lambda: self.play_tone(self.tone_r, "RIGHT")).pack(side="left", padx=4)
+            ttk.Button(row, text="▶ Both (left → right)", style="Action.TButton",
                        command=self.play_tone).pack(side="left", padx=4)
+            bad = ttk.Frame(self, padding=(18, 10))
+            bad.pack(fill="x")
+            self.bad_l = tk.BooleanVar(value=False)
+            self.bad_r = tk.BooleanVar(value=False)
+            for var, txt in ((self.bad_l, "Left speaker is bad / weak / crackles"),
+                             (self.bad_r, "Right speaker is bad / weak / crackles")):
+                tk.Checkbutton(bad, text=txt, variable=var, bg=BG, fg=TEXT, selectcolor=BG2,
+                               activebackground=BG, activeforeground=TEXT,
+                               font=(FONT, 12)).pack(anchor="w", pady=2)
         else:
             ttk.Button(row, text="● Record 3s", style="Action.TButton",
                        command=self.record).pack(side="left", padx=4)
@@ -1191,19 +1215,25 @@ class AudioTestWindow(TestWindow):
             self.level.pack(fill="x", padx=18, pady=12)
         self.footer()
 
-    def _make_tone(self) -> None:
+    def _make_tone(self, path: Optional[Path] = None, side: str = "") -> None:
         try:
             import math
             import struct
             rate = 48000
             frames = bytearray()
             for i in range(rate * 2):
-                # left 440 Hz for 1s, right 660 Hz for 1s, then both
+                # default: left 440 Hz for 1s, then right 660 Hz for 1s.
+                # side "L"/"R": that side only, 2 s, a sweep so rattles are audible.
                 t = i / rate
-                l = math.sin(2 * math.pi * 440 * t) * (0.35 if t < 1.0 else 0.0)
-                r = math.sin(2 * math.pi * 660 * t) * (0.35 if t >= 1.0 else 0.0)
+                if side:
+                    f = 300 + 900 * t / 2
+                    v = math.sin(2 * math.pi * f * t) * 0.45
+                    l, r = (v, 0.0) if side == "L" else (0.0, v)
+                else:
+                    l = math.sin(2 * math.pi * 440 * t) * (0.35 if t < 1.0 else 0.0)
+                    r = math.sin(2 * math.pi * 660 * t) * (0.35 if t >= 1.0 else 0.0)
                 frames += struct.pack("<hh", int(l * 32767), int(r * 32767))
-            with wave.open(str(self.tone_path), "wb") as w:
+            with wave.open(str(path or self.tone_path), "wb") as w:
                 w.setnchannels(2)
                 w.setsampwidth(2)
                 w.setframerate(rate)
@@ -1218,14 +1248,19 @@ class AudioTestWindow(TestWindow):
             return ["aplay", "-q"]
         return None
 
-    def play_tone(self) -> None:
+    def play_tone(self, path: Optional[Path] = None, label: str = "") -> None:
         player = self._player()
         if not player:
             self.status.configure(text="No paplay/aplay found. Install alsa-utils.")
             return
-        self.status.configure(text="Playing tone...")
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        self.status.configure(text=f"Playing {label or 'left, then right'}...")
         try:
-            self.proc = subprocess.Popen(player + [str(self.tone_path)],
+            self.proc = subprocess.Popen(player + [str(path or self.tone_path)],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
             self.status.configure(text=f"Playback error: {e}")
@@ -1328,6 +1363,12 @@ class AudioTestWindow(TestWindow):
                 self.proc.terminate()
             except Exception:
                 pass
+        if self.mode == "speakers":
+            bad = [side for side, var in (("left", self.bad_l), ("right", self.bad_r)) if var.get()]
+            if bad:
+                self.parent.test_notes["Speakers"] = " + ".join(bad) + " speaker bad"
+                if result == "Passed":
+                    result = "Failed"
         super().finish(result)
 
 
@@ -1594,6 +1635,112 @@ class BluetoothTestWindow(RadioTestWindow):
         return f"Bluetooth card {m.group(1)}", items, show
 
 
+class TouchscreenTestWindow(TestWindow):
+    """Draw with a finger on the screen; touches arrive as pointer events."""
+
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Touchscreen Test", "980x680")
+        name = (parent.specs.get("inputs", {}) or {}).get("touchscreen_name", "")
+        self.header("TOUCHSCREEN TEST", f"Touch and drag with your FINGER across the whole box, corners included. Device: {name}")
+        self.canvas = tk.Canvas(self, bg=BG2, highlightbackground=BG3, highlightthickness=2)
+        self.canvas.pack(fill="both", expand=True, padx=18, pady=10)
+        self.cells: set = set()
+        self.status = ttk.Label(self, text="Waiting for touch...", style="Muted.TLabel")
+        self.status.pack(anchor="w", padx=18)
+        for seq in ("<B1-Motion>", "<Button-1>"):
+            self.canvas.bind(seq, self.on_touch)
+        self.footer()
+
+    def on_touch(self, e: tk.Event) -> None:
+        self.canvas.create_oval(e.x - 6, e.y - 6, e.x + 6, e.y + 6, fill=GREEN, outline="")
+        w, h = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+        self.cells.add((min(3, e.x * 4 // w), min(2, e.y * 3 // h)))
+        self.status.configure(text=f"Touched {len(self.cells)}/12 areas of the screen"
+                              + ("  — all areas respond, press PASS." if len(self.cells) >= 12 else ""))
+
+
+class SensorInfoWindow(TestWindow):
+    """Fingerprint reader / IR face camera: shows what was found and lets the
+    technician try it.  Linux can't enroll most of these sensors, so the check
+    is: detected + (where possible) it answers."""
+
+    def __init__(self, parent: "AetherApp", kind: str):
+        self.kind = kind
+        title = "Fingerprint Reader" if kind == "fp" else "Face / IR Camera"
+        super().__init__(parent, title, "820x560")
+        specs = parent.specs or {}
+        dev = (specs.get("inputs", {}) or {}).get("fingerprint", "") if kind == "fp" else \
+              (specs.get("radios", {}) or {}).get("ir_camera", "")
+        self.header(title.upper(), "Detected device:")
+        tk.Label(self, text=f"✓  {dev}", bg=BG, fg=GREEN, font=(FONT, 18, "bold"),
+                 anchor="w").pack(fill="x", padx=18, pady=(4, 8))
+        self.status = ttk.Label(self, text="", style="Muted.TLabel", wraplength=760, justify="left")
+        self.status.pack(anchor="w", padx=18)
+        self.img_label = tk.Label(self, bg=BG)
+        self.img_label.pack(pady=8)
+        row = ttk.Frame(self, padding=(18, 4))
+        row.pack(fill="x")
+        if kind == "fp":
+            self.status.configure(text="Touch the sensor and press «Check sensor». If the sensor answers, press PASS. "
+                                       "Many Dell/HP sensors only work in Windows — then press PASS if it is detected "
+                                       "and not physically damaged.")
+            ttk.Button(row, text="Check sensor", style="Action.TButton", command=self.check_fp).pack(side="left", padx=4)
+        else:
+            self.status.configure(text="Press «Capture IR frame» and hold your face in front of the camera. "
+                                       "An IR camera shows a grey picture; the small red IR light may blink.")
+            ttk.Button(row, text="Capture IR frame", style="Action.TButton", command=self.capture_ir).pack(side="left", padx=4)
+        self.footer()
+
+    def check_fp(self) -> None:
+        def worker() -> None:
+            out = run_cmd(["fprintd-list", "root"], timeout=10) if which("fprintd-list") else ""
+            ok = bool(re.search(r"Fingerprints for user|found \d+ devices|Using device", out, re.I))
+            msg = ("✓ The sensor answers (libfprint driver found)." if ok else
+                   "No Linux driver for this sensor — check it is present and undamaged, then PASS or FAIL.")
+            bb("fingerprint_check", ok=ok, out=out[-300:])
+            try:
+                self.after(0, lambda: self.status.configure(text=msg))
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def capture_ir(self) -> None:
+        dev = ""
+        for v in sorted(Path("/sys/class/video4linux").glob("video*")):
+            if re.search(r"\bIR\b|infrared|Integrated I$|Hello", Path(v / "name").read_text(errors="ignore") if (v / "name").exists() else "", re.I):
+                dev = f"/dev/{v.name}"
+                break
+        if not dev or not which("fswebcam"):
+            self.status.configure(text="Could not open the IR camera from Linux — PASS if it is detected and the lens is undamaged.")
+            return
+        out = self.parent.report_dir / "ir_frame.jpg"
+
+        def worker() -> None:
+            run_cmd(["fswebcam", "-d", dev, "-r", "640x360", "--no-banner", "-p", "GREY", str(out)], timeout=15)
+            if not out.exists():
+                run_cmd(["fswebcam", "-d", dev, "--no-banner", str(out)], timeout=15)
+            bb("ir_capture", ok=out.exists())
+            try:
+                self.after(0, self._show_ir, out)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_ir(self, out: Path) -> None:
+        if not out.exists():
+            self.status.configure(text="No picture from the IR camera. FAIL if Windows Hello also doesn't work.")
+            return
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(out)
+            im.thumbnail((480, 270))
+            self._ir_img = ImageTk.PhotoImage(im)
+            self.img_label.configure(image=self._ir_img)
+            self.status.configure(text="IR picture captured. If you can see your face, press PASS.")
+        except Exception as e:
+            self.status.configure(text=f"Captured, but can't show it: {e}")
+
+
 class USBTestWindow(RadioTestWindow):
     """Lists what is plugged into the USB ports by name (like Windows) and
     read/write-tests any plugged stick.  Field test 9/12: the raw lsusb
@@ -1728,6 +1875,7 @@ class AetherApp(tk.Tk):
         self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self.specs: Dict[str, Any] = {}
         self.results: Dict[str, str] = {}
+        self.test_notes: Dict[str, str] = {}
         self.report: Optional[Dict[str, Any]] = None
         self.report_files: Dict[str, Path] = {}
         self.current_step = -1
@@ -1920,7 +2068,8 @@ class AetherApp(tk.Tk):
         icon, st = self.step_widgets[key]
         colors = {"running": (YELLOW, "▶"), "Passed": (GREEN, "✓"),
                   "Failed": (RED, "✕"), "Skipped": (MUTED, "—"),
-                  "waiting": (MUTED, "○"), "Error": (RED, "!")}
+                  "waiting": (MUTED, "○"), "Error": (RED, "!"),
+                  "Not present": (MUTED, "–")}
         color, glyph = colors.get(status, (MUTED, "○"))
         try:
             icon.configure(text=glyph, foreground=color)
@@ -1930,7 +2079,7 @@ class AetherApp(tk.Tk):
 
     def _set_progress(self) -> None:
         total = len(STEP_ORDER)
-        done = sum(1 for k, _, _ in STEP_ORDER if self.results.get(k) in ("Passed", "Failed", "Skipped", "Error"))
+        done = sum(1 for k, _, _ in STEP_ORDER if self.results.get(k) in ("Passed", "Failed", "Skipped", "Error", "Not present"))
         pct = int(done / total * 100) if total else 0
         try:
             self.progress["value"] = pct
@@ -2024,6 +2173,22 @@ class AetherApp(tk.Tk):
                 window = AudioTestWindow(self, "mic")
             elif key == "Webcam":
                 window = WebcamTestWindow(self)
+            elif key in ("FaceIR", "Fingerprint", "Touchscreen"):
+                inp = (self.specs or {}).get("inputs", {}) or {}
+                present = {"FaceIR": bool(((self.specs or {}).get("radios", {}) or {}).get("ir_camera")),
+                           "Fingerprint": bool(inp.get("fingerprint")),
+                           "Touchscreen": inp.get("touchscreen") == "Yes"}[key]
+                if not present:
+                    # Optional hardware this laptop doesn't have: no window, no penalty.
+                    self.results[key] = "Not present"
+                    bb("test_result", test=key, result="Not present", seconds=0)
+                    self._set_step(key, "Not present", "not present")
+                    self._set_progress()
+                    self._log(f"{label}: not present on this laptop", "warn")
+                    self.after(100, self._next_test)
+                    return
+                window = TouchscreenTestWindow(self) if key == "Touchscreen" else \
+                         SensorInfoWindow(self, "fp" if key == "Fingerprint" else "ir")
             elif key == "Wi-Fi":
                 window = WifiTestWindow(self)
             elif key == "Bluetooth":
@@ -2070,6 +2235,8 @@ class AetherApp(tk.Tk):
         try:
             self.report = make_report(self.specs, self.results, self.cfg,
                                       notes=self.cfg.get("notes", ""))
+            if self.test_notes:
+                self.report["test_notes"] = dict(self.test_notes)
             bb("report_built", score=self.report.get("score"), grade=self.report.get("grade"), verdict=self.report.get("verdict"))
             self.report["blackbox"] = list(BLACKBOX["tail"])[-80:]
             snapshot = None
