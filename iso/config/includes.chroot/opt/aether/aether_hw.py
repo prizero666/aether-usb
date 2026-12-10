@@ -441,9 +441,11 @@ def storage_info() -> Dict[str, Any]:
         summary_parts.append(label)
 
     hidden = "" if disks else _hidden_disk_reason()
+    diag = {} if disks else storage_diagnostics()
     return {
         "disks": disks,
         "hidden_reason": hidden,
+        "diagnostics": diag,
         # which path produced the list (lsblk failed on the 9/12 7410 and the
         # sysfs fallback ran); the raw lsblk answer helps find out why
         "source": "lsblk" if isinstance(data, dict) else "sysfs",
@@ -451,24 +453,67 @@ def storage_info() -> Dict[str, Any]:
                        "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN,RM,MOUNTPOINT"], timeout=10)[:300] or "no output",
         "total_bytes": total,
         "total": human_bytes(total),
-        "summary": " + ".join(summary_parts) if summary_parts else "N/A",
+        "summary": " + ".join(summary_parts) if summary_parts else {
+            "RAID_RST": "HIDDEN by BIOS RAID On - set SATA/NVMe Operation to AHCI",
+            "VMD": "HIDDEN by Intel VMD in BIOS - turn VMD off",
+            "NVME_NO_DISK": "NVMe slot found but no disk answers",
+        }.get(hidden, "No internal disk found"),
         "health": "Passed" if disks and all(d["health"] in ("PASSED", "OK") for d in disks) else
                   ("Failed" if any(d["health"] == "FAILED" for d in disks) else "Warning"),
     }
 
 
+def _pci_storage() -> List[Dict[str, str]]:
+    """Storage controllers straight from sysfs (no lspci needed)."""
+    out = []
+    for d in sorted(Path("/sys/bus/pci/devices").glob("*")):
+        cls = read_text(d / "class").lower()
+        if not cls.startswith("0x01"):
+            continue
+        drv = ""
+        try:
+            drv = Path(os.readlink(d / "driver")).name
+        except Exception:
+            pass
+        out.append({"slot": d.name, "class": cls, "vendor": read_text(d / "vendor"),
+                    "device": read_text(d / "device"), "driver": drv})
+    return out
+
+
 def _hidden_disk_reason() -> str:
-    """Explain an empty disk list.  Intel RST "RAID On" (common on Dell
-    7th-10th gen) hides NVMe drives from Linux; the kernel says so."""
+    """Explain an empty disk list.
+    RAID_RST: Intel RST "RAID On" (Dell/HP 7th-10th gen) hides the NVMe behind
+              the SATA controller (PCI class 0x0104xx, or the kernel says
+              "remapped NVMe").
+    VMD:      Intel VMD (11th gen+) owns the NVMe and the vmd driver is not bound.
+    NVME_NO_DISK: an NVMe controller is on the bus but shows no disk (driver /
+              dead drive).
+    Field test 9/12: on the 7410 the old lspci/dmesg text match said NONE."""
+    ctrls = _pci_storage()
     log = run(["dmesg"], timeout=6)
-    if re.search(r"remapped NVMe|RAID to AHCI", log, re.I):
+    if re.search(r"remapped NVMe|RAID to AHCI|Intel RST", log, re.I):
         return "RAID_RST"
-    pci = run(["lspci", "-nn"], timeout=6) if has_tool("lspci") else ""
-    if re.search(r"RAID bus controller", pci, re.I):
-        return "RAID_RST"
-    if re.search(r"Volume Management Device|\bVMD\b", pci, re.I) and not Path("/sys/bus/pci/drivers/vmd").exists():
-        return "VMD"
+    for c in ctrls:
+        if c["class"].startswith("0x0104"):
+            # 8086:9a0b / 467f / 467d … are VMD controllers, the rest is RST RAID
+            if c["vendor"] == "0x8086" and c["device"] in ("0x9a0b", "0x467f", "0x467d", "0xa77f", "0xad0b", "0x7d0b"):
+                return "VMD" if c["driver"] != "vmd" else "RAID_RST"
+            return "RAID_RST"
+    if any(c["class"].startswith("0x0108") for c in ctrls):
+        return "NVME_NO_DISK"
     return "NONE"
+
+
+def storage_diagnostics() -> Dict[str, Any]:
+    """Kept in the report so a missing disk can be explained from the USB."""
+    log = run(["dmesg"], timeout=6)
+    lines = [l for l in log.splitlines() if re.search(r"nvme|ahci|vmd|raid|rst|ata\d", l, re.I)]
+    return {
+        "pci_storage": _pci_storage(),
+        "dmesg": lines[-40:],
+        "block": [p.name for p in sorted(Path("/sys/block").glob("*"))],
+        "lsblk": run(["lsblk", "-o", "NAME,TYPE,SIZE,TRAN,RM,MODEL"], timeout=8)[:1500],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -754,11 +799,44 @@ def input_devices() -> Dict[str, Any]:
     lower = " | ".join(names).lower()
     touchpad = any(k in lower for k in ("touchpad", "synaptics", "elan", "alps", "precision"))
     keyboard_bl = bool(list(Path("/sys/class/leds").glob("*kbd_backlight*")))
+    touch = [n for n in names if re.search(r"touch ?screen|wacom|goodix|atmel|maxtouch|elan(?:2|9)|raydium|g2touch|melfas|eGalax|ELAN Touchscreen", n, re.I)
+             and not re.search(r"touchpad|mouse|pen$", n, re.I)]
     return {
         "names": names,
         "touchpad": "Detected" if touchpad else "Not detected",
         "keyboard_backlight": "Yes" if keyboard_bl else "No",
+        "touchscreen": "Yes" if touch else "No",
+        "touchscreen_name": touch[0] if touch else "",
+        "fingerprint": fingerprint_reader(),
     }
+
+
+FPR_IDS = {"138a", "27c6", "06cb", "08ff", "147e", "1c7a", "10a5", "2808", "298d", "04f3"}
+
+
+def fingerprint_reader() -> str:
+    """Name of a fingerprint reader on USB, or "" when none is found."""
+    for d in sorted(Path("/sys/bus/usb/devices").glob("*")):
+        vid = read_text(d / "idVendor").lower()
+        name = clean(read_text(d / "product"))
+        if not vid:
+            continue
+        if re.search(r"finger|fpr|controlvault|biometric|fp sensor", name, re.I):
+            return name or f"USB {vid}"
+        # Validity / Goodix / Synaptics FP / AuthenTec / Upek … (06cb and 04f3 are
+        # also touchpads, but those sit on I2C, not USB)
+        if vid in FPR_IDS and not re.search(r"touch|mouse|keyboard|hub", name, re.I):
+            return name or f"fingerprint reader {vid}:{read_text(d / 'idProduct')}"
+    return ""
+
+
+def ir_camera() -> str:
+    """Windows Hello / face-unlock infrared camera, or ""."""
+    for v in sorted(Path("/sys/class/video4linux").glob("video*")):
+        name = read_text(v / "name")
+        if re.search(r"\bIR\b|infrared|Integrated I$|Hello", name, re.I):
+            return name
+    return ""
 
 
 def usb_devices() -> List[Dict[str, str]]:
@@ -800,6 +878,7 @@ def radios_info() -> Dict[str, Any]:
         "ethernet": eth_ifaces,
         "bluetooth": bt,
         "cameras": cams,
+        "ir_camera": ir_camera(),
     }
 
 

@@ -25,6 +25,7 @@ libinput-tools
 alsa-utils
 alsa-ucm-conf
 fswebcam
+fprintd
 v4l-utils
 smartmontools
 dmidecode
