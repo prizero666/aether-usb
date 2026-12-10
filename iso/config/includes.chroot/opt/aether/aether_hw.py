@@ -827,6 +827,14 @@ def fingerprint_reader() -> str:
         # also touchpads, but those sit on I2C, not USB)
         if vid in FPR_IDS and not re.search(r"touch|mouse|keyboard|hub", name, re.I):
             return name or f"fingerprint reader {vid}:{read_text(d / 'idProduct')}"
+        # Dell ControlVault (Broadcom 0a5c:58xx) = fingerprint + smartcard; its sysfs
+        # product name is just "5880"/"58200", so the 7410 reader was "Not present" (10/12)
+        if vid == "0a5c" and read_text(d / "idProduct").lower().startswith("58"):
+            return "Dell ControlVault fingerprint reader"
+    # last resort: lsusb's own device names
+    for line in run(["lsusb"], timeout=6).splitlines():
+        if re.search(r"fingerprint|controlvault|fpr|biometric", line, re.I):
+            return re.sub(r"^.*ID [0-9a-f:]+\s*", "", line).strip()[:80]
     return ""
 
 

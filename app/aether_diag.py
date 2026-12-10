@@ -1294,10 +1294,18 @@ class AudioTestWindow(TestWindow):
             try:
                 devs = re.findall(r"card (\d+):.*?device (\d+):", run_cmd(["arecord", "-l"], timeout=6))
                 for card in sorted({c for c, _ in devs}):
-                    for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1", "Mic Boost",
-                                "Internal Mic Boost", "Headset Mic"):
-                        subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%", "cap", "unmute"],
+                    # One value per call: a switch-only control (e.g. Realtek "Internal Mic")
+                    # rejects "80%" and then ignores "cap" too — that left the 7410's
+                    # built-in mic off and recorded the empty headset jack (10/12).
+                    for ctl in ("Capture", "Mic", "Dmic0", "Dmic1", "Mic Boost", "Internal Mic Boost"):
+                        subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                    for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1"):
+                        subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "cap"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                    # exclusive capture group: turning the built-in mic on turns the jack off
+                    subprocess.run(["amixer", "-q", "-c", card, "sset", "Headset Mic", "nocap"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
                     # Dell/HP Realtek codecs: the built-in mic is an "Input Source" choice
                     for src in ("Internal Mic", "Mic"):
                         r = subprocess.run(["amixer", "-q", "-c", card, "sset", "Input Source", src],
