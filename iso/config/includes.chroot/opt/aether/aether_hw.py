@@ -520,25 +520,171 @@ def storage_diagnostics() -> Dict[str, Any]:
 # GPU / EDID / screen
 # ---------------------------------------------------------------------------
 
+# Dedicated-GPU memory by model. Linux without the NVIDIA driver cannot read
+# VRAM, so this table is the source for NVIDIA; "?" marks models that shipped
+# with more than one memory size (the technician confirms).
+NVIDIA_VRAM = {
+    "MX110": "2GB", "MX130": "2GB", "MX150": "2GB?", "MX230": "2GB", "MX250": "2GB?", "MX330": "2GB",
+    "MX350": "2GB", "MX450": "2GB", "MX550": "2GB", "MX570": "2GB", "920MX": "2GB", "930MX": "2GB",
+    "940MX": "2GB?", "GTX 950M": "2GB?", "GTX 960M": "2GB?", "GTX 965M": "2GB?", "GTX 970M": "3GB?",
+    "GTX 980M": "4GB?", "GTX 1050": "4GB?", "GTX 1050 TI": "4GB", "GTX 1060": "6GB", "GTX 1070": "8GB",
+    "GTX 1080": "8GB", "GTX 1650": "4GB", "GTX 1650 TI": "4GB", "GTX 1660 TI": "6GB",
+    "RTX 2050": "4GB", "RTX 2060": "6GB", "RTX 2070": "8GB", "RTX 2080": "8GB", "RTX 3050": "4GB?",
+    "RTX 3050 TI": "4GB", "RTX 3060": "6GB", "RTX 3070": "8GB", "RTX 3070 TI": "8GB", "RTX 3080": "8GB?",
+    "RTX 3080 TI": "16GB", "RTX 4050": "6GB", "RTX 4060": "8GB", "RTX 4070": "8GB", "RTX 4080": "12GB",
+    "RTX 4090": "16GB",
+    "K1100M": "2GB", "K2100M": "2GB", "K3100M": "4GB", "M520": "2GB", "M600M": "2GB", "M620": "2GB",
+    "M1000M": "2GB?", "M1200": "4GB", "M2000M": "4GB", "M2200": "4GB", "M3000M": "4GB", "M4000M": "4GB",
+    "M5000M": "8GB", "P500": "2GB", "P520": "2GB", "P600": "4GB", "P620": "4GB", "P1000": "4GB",
+    "P2000": "4GB", "P3000": "6GB", "P3200": "6GB", "P4000": "8GB", "P4200": "8GB", "P5000": "16GB",
+    "P5200": "16GB", "T500": "2GB?", "T550": "4GB", "T600": "4GB", "T1000": "4GB", "T1200": "4GB",
+    "T2000": "4GB", "RTX 3000": "6GB", "RTX 4000": "8GB", "RTX 5000": "16GB", "RTX A500": "4GB",
+    "RTX A1000": "4GB", "RTX A2000": "4GB?", "RTX A3000": "6GB?", "RTX A4000": "8GB", "RTX A4500": "16GB",
+    "RTX A5000": "16GB", "RTX A5500": "16GB", "RTX 2000 ADA": "8GB", "RTX 3000 ADA": "8GB",
+    "RTX 3500 ADA": "12GB", "RTX 4000 ADA": "12GB", "RTX 5000 ADA": "16GB",
+}
+AMD_VRAM = {
+    "R5 M330": "2GB", "R7 M260": "2GB", "R7 M265": "2GB", "R7 M340": "2GB", "R7 M350": "2GB",
+    "R7 M360": "2GB", "R7 M370": "2GB?", "R7 M440": "2GB", "R7 M445": "2GB?", "R7 M460": "2GB",
+    "R9 M370X": "2GB", "R9 M375X": "2GB?", "R9 M470X": "4GB", "530": "2GB?", "535": "2GB",
+    "540": "2GB?", "540X": "2GB?", "550": "2GB?", "550X": "2GB?", "560X": "4GB", "620": "2GB",
+    "625": "2GB", "630": "2GB", "640": "2GB", "RX 5500M": "4GB", "RX 5600M": "6GB", "RX 6500M": "4GB",
+    "RX 6600M": "8GB", "RX 6700M": "10GB", "RX 7600S": "8GB", "PRO WX 2100": "2GB",
+    "PRO WX 3100": "4GB", "PRO WX 3200": "4GB", "PRO WX 4130": "2GB?", "PRO WX 4150": "4GB",
+    "PRO WX 7100": "8GB", "FIREPRO M5100": "2GB", "FIREPRO W5170M": "2GB", "FIREPRO W4170M": "2GB",
+    "FIREPRO W6150M": "4GB", "HD 8600M": "2GB?", "HD 8670M": "2GB?", "HD 8790M": "2GB",
+}
+AMD_IGPU_RX = re.compile(r"\b(Raven|Picasso|Renoir|Lucienne|Cezanne|Barcelo|Rembrandt|Phoenix|Hawk Point|"
+                         r"Mendocino|Carrizo|Stoney|Bristol|Kaveri|Vega Series|Vega Mobile|Radeon Graphics|Radeon Vega)\b",
+                         re.I)
+
+
+def _gpu_name(raw: str) -> Tuple[str, str]:
+    """lspci text -> (vendor, canonical name) in the system's spelling:
+    "Intel Iris Xe Graphics", "NVIDIA GeForce MX250", "NVIDIA T1200", "NVIDIA Quadro P620",
+    "NVIDIA RTX A2000", "AMD Radeon 540X"."""
+    s = raw
+    vendor = "NVIDIA" if re.search(r"nvidia", s, re.I) else "AMD" if re.search(r"\b(amd|ati|radeon)\b", s, re.I) \
+        else "Intel" if re.search(r"intel", s, re.I) else ""
+    brs = [b for b in re.findall(r"\[([^\]]+)\]", s) if not re.fullmatch(r"AMD/ATI|[0-9a-f]{4}:[0-9a-f]{4}", b, re.I)]
+    if brs:
+        segs = [x.strip() for x in re.split(r"\s+/\s+", brs[-1])]
+        s = next((x for x in segs if not re.search(r"PRO WX|E91\d\d", x, re.I)), segs[0]) if vendor == "AMD" else segs[0]
+    else:
+        s = re.sub(r"^.*?(Corporation|Inc\.?|Technologies)\s*", "", s, flags=re.I)
+    s = re.sub(r"\b(Mobile|Max-Q|Laptop GPU|Controller|Corporation|Design)\b", "", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip(" /")
+    if vendor == "Intel":
+        m = re.search(r"(Iris Xe|Iris Plus|Iris Pro|Iris|UHD|HD|Arc)\s*(?:Graphics)?\s*(A?\d{3,4}[A-Z]?)?", s, re.I)
+        if m:
+            fam = {"iris xe": "Iris Xe", "iris plus": "Iris Plus", "iris pro": "Iris Pro", "iris": "Iris",
+                   "uhd": "UHD", "hd": "HD", "arc": "Arc"}[m.group(1).lower()]
+            return vendor, f"Intel {fam} Graphics" + (f" {m.group(2)}" if m.group(2) else "") if fam != "Arc" \
+                else f"Intel Arc {m.group(2) or ''}".strip()
+        if re.search(r"4th Gen Core Processor Integrated", raw, re.I):
+            return vendor, "Intel HD Graphics 4600"
+        return vendor, "Intel Graphics"
+    if vendor == "NVIDIA":
+        s = re.sub(r"\b(Graphics|Generation)\b", "", s, flags=re.I).strip()
+        u = s.upper()
+        if re.match(r"(GEFORCE )?(MX\d|\d{3}MX|GTX|RTX \d{4}\b(?! ADA))", u) and not re.match(r"RTX (3000|4000|5000)$", u):
+            s = "GeForce " + re.sub(r"^GeForce\s*", "", s, flags=re.I)
+        elif re.match(r"QUADRO (T\d{3,4})$", u):
+            s = s.split()[-1]                               # Quadro T1200 -> T1200 (Turing T-series)
+        elif re.match(r"(RTX A\d|RTX \d{4} ADA)", u):
+            s = s.replace("Ada", "Ada").strip()
+        elif re.match(r"RTX (3000|4000|5000)$", u):
+            s = "Quadro " + s
+        elif not u.startswith(("QUADRO", "T")) and re.match(r"[PMK]\d{3,4}", u):
+            s = "Quadro " + s
+        return vendor, f"NVIDIA {s}"
+    if vendor == "AMD":
+        if AMD_IGPU_RX.search(raw):
+            return vendor, "AMD Radeon Vega Graphics" if re.search(r"vega", raw, re.I) else "AMD Radeon Graphics"
+        s = re.split(r"/", s)[0].strip()                    # "RX 540X/550X/630" -> first model
+        s = re.sub(r"^(AMD\s*)?(Radeon\s*)?", "", s, flags=re.I)
+        s = re.sub(r"^RX (5\d0X?|6\d0)$", r"\1", s, flags=re.I)  # mobile 540X/640 are sold without "RX"
+        s = re.sub(r"(\d{3}) ?x\b", r"\1X", s, flags=re.I)
+        if re.match(r"FirePro", s, re.I):
+            return vendor, f"AMD {s}"
+        return vendor, f"AMD Radeon {s}".strip()
+    return vendor, s or raw
+
+
+def _vram_lookup(vendor: str, name: str) -> Tuple[str, bool]:
+    """Table lookup -> (size, confirm). confirm=True when the model shipped in more than one size."""
+    u = name.upper()
+    if vendor not in ("NVIDIA", "AMD"):
+        return "", False
+    table = NVIDIA_VRAM if vendor == "NVIDIA" else AMD_VRAM
+    key = re.sub(r"^(NVIDIA|AMD)\s+(GEFORCE\s+|QUADRO\s+|RADEON\s+)?", "", u).strip()
+    for k in sorted(table, key=len, reverse=True):      # longest first: "GTX 1050 TI" before "GTX 1050"
+        if key == k or key.startswith(k + " ") or key.endswith(" " + k) or key == "RADEON " + k:
+            v = table[k]
+            return v.rstrip("?"), v.endswith("?")
+    return "", False
+
+
+def _fmt_bytes_gb(b: int) -> str:
+    gb = b / 1024 ** 3
+    return f"{int(round(gb))}GB" if gb >= 1 else f"{int(round(b / 1024 ** 2))}MB"
+
+
 def gpu_info() -> Dict[str, Any]:
+    """Every display adapter, like Task Manager: integrated/dedicated, clean name and memory.
+    Field ask 12/12: show both cards when a laptop has two, with how many GB each has."""
     lines: List[str] = []
+    cards: List[Dict[str, Any]] = []
     if has_tool("lspci"):
         out = run(["lspci", "-nn"], timeout=8)
         for line in out.splitlines():
-            if re.search(r"VGA compatible controller|3D controller|Display controller", line, re.I):
-                # 00:02.0 VGA compatible controller [0300]: Intel ... [8086:9a49] (rev 01)
-                name = line.split(": ", 1)[1] if ": " in line else line
-                name = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]\s*", " ", name, flags=re.I)
-                name = re.sub(r"\s*\(rev [^)]+\)\s*$", "", name).strip()
-                if name and name not in lines:
-                    lines.append(name)
+            if not re.search(r"VGA compatible controller|3D controller|Display controller", line, re.I):
+                continue
+            addr = line.split()[0] if line.split() else ""
+            name = line.split(": ", 1)[1] if ": " in line else line
+            name = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]\s*", " ", name, flags=re.I)
+            name = re.sub(r"\s*\(rev [^)]+\)\s*$", "", name).strip()
+            if not name or name in lines:
+                continue
+            lines.append(name)
+            vendor, clean = _gpu_name(name)
+            integrated = vendor == "Intel" and not re.search(r"\bArc A\d|DG2", name, re.I) \
+                or (vendor == "AMD" and bool(AMD_IGPU_RX.search(name)))
+            card: Dict[str, Any] = {"name": clean, "vendor": vendor, "raw": name,
+                                    "kind": "integrated" if integrated else "dedicated",
+                                    "memory": "", "memory_source": "", "confirm": False}
+            dev = Path("/sys/bus/pci/devices") / (addr if addr.count(":") == 2 else f"0000:{addr}")
+            if integrated:
+                card["memory"], card["memory_source"] = "shared", "system RAM"
+            else:
+                vt = read_int(dev / "mem_info_vram_total")          # amdgpu exposes the real size
+                if vt:
+                    card["memory"], card["memory_source"] = _fmt_bytes_gb(vt), "driver"
+                else:
+                    size, confirm = _vram_lookup(vendor, clean)
+                    # one chip sold under several names (lspci "540X/550X/630") -> the technician confirms
+                    if "/" in (re.findall(r"\[([^\]]+)\]", name) or [""])[-1]:
+                        confirm = True
+                    if size:
+                        card["memory"], card["memory_source"], card["confirm"] = size, "model table", confirm
+            cards.append(card)
     if not lines:
         for card in sorted(DRM.glob("card[0-9]")):
             vendor = read_text(card / "device/vendor")
             device = read_text(card / "device/device")
             if vendor or device:
                 lines.append(f"{vendor}:{device}")
-    return {"adapters": lines, "summary": " + ".join(lines) if lines else "N/A"}
+    # integrated first, like Task Manager (GPU 0 / GPU 1)
+    cards.sort(key=lambda c: 0 if c["kind"] == "integrated" else 1)
+    parts = []
+    for c in cards:
+        if c["kind"] == "integrated":
+            parts.append(f'{c["name"]} (integrated, shared memory)')
+        else:
+            mem = (" " + c["memory"] + ("?" if c["confirm"] else "")) if c["memory"] else ""
+            parts.append(f'{c["name"]}{mem} (dedicated)')
+    summary = " + ".join(parts) if parts else (" + ".join(lines) if lines else "N/A")
+    return {"adapters": lines, "cards": cards, "summary": summary}
 
 
 def _edid_parse(raw: bytes) -> Optional[Dict[str, Any]]:
@@ -560,16 +706,24 @@ def _edid_parse(raw: bytes) -> Optional[Dict[str, Any]]:
     if w_cm and h_cm:
         diag_in = round((w_cm ** 2 + h_cm ** 2) ** 0.5 / 2.54, 1)
 
-    # detailed timing descriptor #1 (offset 54)
-    d = raw[54:72]
-    if len(d) == 18 and d[0] or d[1]:
+    # detailed timing descriptors: #1 is the native mode; high-refresh panels
+    # (120/144/240Hz) often list a second timing at the same resolution.
+    timings = []
+    for off in (54, 72, 90, 108):
+        d = raw[off:off + 18]
+        if len(d) < 18 or not (d[0] or d[1]):
+            continue
         pixclk = (d[0] | (d[1] << 8)) * 10000  # Hz
-        hact = ((d[4] & 0xF0) << 4) | d[2]
-        hblank = ((d[4] & 0x0F) << 8) | d[3]
-        vact = ((d[7] & 0xF0) << 4) | d[5]
-        vblank = ((d[7] & 0x0F) << 8) | d[6]
-        htotal, vtotal = hact + hblank, vact + vblank
-        refresh = round(pixclk / (htotal * vtotal), 1) if htotal and vtotal else None
+        th = ((d[4] & 0xF0) << 4) | d[2]
+        tv = ((d[7] & 0xF0) << 4) | d[5]
+        ht = th + (((d[4] & 0x0F) << 8) | d[3])
+        vt = tv + (((d[7] & 0x0F) << 8) | d[6])
+        if th and tv and ht and vt:
+            timings.append((th, tv, pixclk / (ht * vt)))
+    if timings:
+        hact, vact, _ = timings[0]
+        rates = [r for (w, h, r) in timings if (w, h) == (hact, vact)]
+        refresh = round(max(rates))
     else:
         hact = vact = 0
         refresh = None
@@ -605,6 +759,30 @@ def _edid_parse(raw: bytes) -> Optional[Dict[str, Any]]:
     }
 
 
+def resolution_label(w: Optional[int], h: Optional[int]) -> str:
+    """1920x1080 -> FHD, 2560x1440 -> QHD ... (the names on laptop spec sheets)."""
+    if not w or not h:
+        return ""
+    w, h = max(w, h), min(w, h)
+    if w >= 3800:
+        return "4K UHD+" if h >= 2400 else "4K UHD"
+    if w >= 3100:
+        return "QHD+"                      # 3200x1800 (XPS / Precision)
+    if w >= 2800:
+        return "3K"
+    if w >= 2500:
+        return "QHD+" if h >= 1600 else "QHD"
+    if w >= 2100:
+        return "2K"
+    if w >= 1900:
+        return "FHD+" if h >= 1200 else "FHD"
+    if w >= 1600:
+        return "HD+"
+    if w >= 1280:
+        return "HD"
+    return ""
+
+
 def screen_info() -> Dict[str, Any]:
     panels: List[Dict[str, Any]] = []
     for edid in sorted(DRM.glob("card*-*/edid")):
@@ -621,6 +799,9 @@ def screen_info() -> Dict[str, Any]:
         if p.get("size_inch"):
             bits.append(f'{p["size_inch"]}"')
         if p.get("width_px") and p.get("height_px"):
+            p["resolution"] = resolution_label(p["width_px"], p["height_px"])
+            if p["resolution"]:
+                bits.append(p["resolution"])
             bits.append(f'{p["width_px"]}x{p["height_px"]}')
         if p.get("refresh_hz"):
             bits.append(f'{p["refresh_hz"]:g}Hz')
@@ -641,7 +822,8 @@ def screen_info() -> Dict[str, Any]:
                     if hm:
                         hz = f" @ {hm.group(1)}Hz"
                     break
-            return {"panels": [], "summary": res + hz}
+            lab = resolution_label(int(m.group(1)), int(m.group(2)))
+            return {"panels": [], "summary": (lab + " " if lab else "") + res + hz}
     return {"panels": [], "summary": "N/A"}
 
 
