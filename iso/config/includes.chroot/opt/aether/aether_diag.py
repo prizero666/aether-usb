@@ -127,6 +127,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+
+def gpu_rows(gpu: Dict[str, Any]) -> List[Tuple[str, str, str]]:
+    """One row per card, like Task Manager: (Arabic label, English label, text)."""
+    cards = (gpu or {}).get("cards") or []
+    if not cards:
+        return [("كرت الشاشة", "GPU", (gpu or {}).get("summary") or "")]
+    rows = []
+    for c in cards:
+        if not c.get("vendor"):
+            rows.append(("كرت الشاشة", "GPU", c.get("name") or ""))
+        elif c.get("kind") == "integrated":
+            rows.append(("كرت الشاشة (داخلي)", "GPU (integrated)", f'{c.get("name")} — shared memory'))
+        else:
+            mem = c.get("memory") or "memory unknown"
+            if c.get("confirm"):
+                mem += " (confirm)"
+            rows.append(("كرت الشاشة (خارجي)", "GPU (dedicated)", f'{c.get("name")} — {mem}'))
+    return rows
+
 def wifi_autoconnect(cfg: Dict[str, Any]) -> None:
     ssid = str(cfg.get("wifi_ssid") or "").strip()
     if not ssid or not which("nmcli"):
@@ -637,7 +656,7 @@ td.v {{ font-weight:600; direction:ltr; text-align:left; }}
   {row('الجيل','CPU generation',s.get('cpu',{}).get('generation'))}
   {row('الرام','RAM',s.get('ram',{}).get('summary'))}
   {row('التخزين','Storage',s.get('storage',{}).get('summary'))}
-  {row('كرت الشاشة','GPU',s.get('gpu',{}).get('summary'))}
+  {''.join(row(a, e, t) for a, e, t in gpu_rows(s.get('gpu', {})))}
   {row('الشاشة','Screen',s.get('screen',{}).get('summary'))}
   {row('البطارية','Battery',bat.get('summary'))}
   {row('صحة البطارية','Battery health',tnum(bat.get('health_percent'),'%'))}
@@ -2298,6 +2317,7 @@ class AetherApp(tk.Tk):
             ("CPU", rep['specs']['cpu'].get('model')),
             ("RAM", rep['specs']['ram'].get('summary')),
             ("Storage", rep['specs']['storage'].get('summary')),
+            *[(e, t) for _a, e, t in gpu_rows(rep['specs'].get('gpu', {}))],
             ("Screen", rep['specs']['screen'].get('summary')),
             ("Battery", rep['specs']['battery'].get('summary')),
             ("Windows key", rep['specs']['security'].get('windows_oem_key') or "—"),
@@ -2305,7 +2325,7 @@ class AetherApp(tk.Tk):
         for k, v in info:
             row = ttk.Frame(left)
             row.pack(fill="x", pady=2)
-            ttk.Label(row, text=k, style="Muted.TLabel", width=14).pack(side="left")
+            ttk.Label(row, text=k, style="Muted.TLabel", width=17).pack(side="left")
             ttk.Label(row, text=("—" if v in (None, "") else str(v)),
                       style="SpecValue.TLabel").pack(side="left")
         ttk.Label(left, text="Tests", style="CardTitle.TLabel").pack(anchor="w", pady=(12, 4))
