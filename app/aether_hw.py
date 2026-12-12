@@ -678,7 +678,9 @@ def gpu_info() -> Dict[str, Any]:
     cards.sort(key=lambda c: 0 if c["kind"] == "integrated" else 1)
     parts = []
     for c in cards:
-        if c["kind"] == "integrated":
+        if not c["vendor"]:
+            parts.append(c["name"])                      # unknown vendor (VM / odd adapter): no guess
+        elif c["kind"] == "integrated":
             parts.append(f'{c["name"]} (integrated, shared memory)')
         else:
             mem = (" " + c["memory"] + ("?" if c["confirm"] else "")) if c["memory"] else ""

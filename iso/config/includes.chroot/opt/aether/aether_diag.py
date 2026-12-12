@@ -135,7 +135,9 @@ def gpu_rows(gpu: Dict[str, Any]) -> List[Tuple[str, str, str]]:
         return [("كرت الشاشة", "GPU", (gpu or {}).get("summary") or "")]
     rows = []
     for c in cards:
-        if c.get("kind") == "integrated":
+        if not c.get("vendor"):
+            rows.append(("كرت الشاشة", "GPU", c.get("name") or ""))
+        elif c.get("kind") == "integrated":
             rows.append(("كرت الشاشة (داخلي)", "GPU (integrated)", f'{c.get("name")} — shared memory'))
         else:
             mem = c.get("memory") or "memory unknown"
