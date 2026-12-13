@@ -1225,14 +1225,123 @@ class AudioTestWindow(TestWindow):
                                activebackground=BG, activeforeground=TEXT,
                                font=(FONT, 12)).pack(anchor="w", pady=2)
         else:
+            self.live_btn = ttk.Button(row, text="🎤 Live mic", style="Action.TButton",
+                                       command=self.toggle_live)
+            self.live_btn.pack(side="left", padx=4)
             ttk.Button(row, text="● Record 3s", style="Action.TButton",
                        command=self.record).pack(side="left", padx=4)
             ttk.Button(row, text="▶ Play recording", style="Action.TButton",
                        command=self.play_recording).pack(side="left", padx=4)
         self.level = ttk.Progressbar(self, maximum=100)
+        self.mic_level = 0.0          # 0..100, written by the capture threads
+        self.mic_peak = 0.0
+        self.streams: List[subprocess.Popen] = []
+        self.live_on = False
         if mode == "mic":
-            self.level.pack(fill="x", padx=18, pady=12)
+            # a VU meter: 32 segments green -> yellow -> red, with a peak marker
+            self.meter = tk.Canvas(self, height=90, bg=BG2, highlightthickness=0)
+            self.meter.pack(fill="x", padx=18, pady=12)
+            tk.Label(self, text="Talk, clap or tap near the mic — the bars should jump.",
+                     bg=BG, fg=MUTED, font=(FONT, 11)).pack(anchor="w", padx=18)
+            self.after(60, self._draw_meter)
         self.footer()
+
+    # -- live microphone meter ------------------------------------------------
+    def _capture_devices(self) -> List[str]:
+        devs = re.findall(r"card (\d+):.*?device (\d+):", run_cmd(["arecord", "-l"], timeout=6))
+        for card in sorted({c for c, _ in devs}):
+            for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1", "Mic Boost",
+                        "Internal Mic Boost", "Headset Mic"):
+                subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%", "cap", "unmute"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            for src in ("Internal Mic", "Mic"):
+                r = subprocess.run(["amixer", "-q", "-c", card, "sset", "Input Source", src],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                if r.returncode == 0:
+                    break
+        return [f"plughw:{c},{d}" for c, d in devs] or ["default"]
+
+    def _stream(self, dev: str, seconds: Optional[float], sink: Optional[bytearray]) -> None:
+        """Read raw 16-bit stereo from one device, update the shared level."""
+        import struct
+        cmd = ["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw"]
+        if seconds:
+            cmd += ["-d", str(int(seconds))]
+        try:
+            pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except Exception:
+            return
+        self.streams.append(pr)
+        chunk = 48000 * 2 * 2 // 20          # 50 ms
+        try:
+            while True:
+                data = pr.stdout.read(chunk) if pr.stdout else b""
+                if not data:
+                    break
+                if sink is not None:
+                    sink.extend(data)
+                n = len(data) // 2
+                vals = struct.unpack("<" + "h" * n, data[:n * 2])
+                rms = (sum(v * v for v in vals[::4]) / max(1, len(vals[::4]))) ** 0.5
+                lvl = min(100.0, rms / 32768 * 400)
+                self.mic_level = max(self.mic_level * 0.6, lvl)
+        except Exception:
+            pass
+
+    def _draw_meter(self) -> None:
+        try:
+            c = self.meter
+            w = max(200, c.winfo_width())
+            h = int(c["height"])
+            c.delete("all")
+            n = 32
+            gap = 3
+            seg = (w - gap * (n + 1)) / n
+            lit = int(round(self.mic_level / 100 * n))
+            self.mic_peak = max(self.mic_level, self.mic_peak - 1.2)
+            peak = int(round(self.mic_peak / 100 * n))
+            for i in range(n):
+                x0 = gap + i * (seg + gap)
+                col = GREEN if i < n * 0.6 else (YELLOW if i < n * 0.85 else RED)
+                fill = col if i < lit else "#2a2f3a"
+                hh = h * (0.35 + 0.65 * i / n)
+                c.create_rectangle(x0, h - hh, x0 + seg, h, fill=fill, width=0)
+            if peak > 0:
+                x0 = gap + (peak - 1) * (seg + gap)
+                c.create_rectangle(x0, 0, x0 + seg, 4, fill=TEXT, width=0)
+            c.create_text(8, 10, anchor="w", fill=MUTED, font=(FONT, 10),
+                          text=f"Mic level {int(self.mic_level)}%")
+            self.mic_level *= 0.85                 # falls back when the sound stops
+        except Exception:
+            return
+        self.after(60, self._draw_meter)
+
+    def _stop_streams(self) -> None:
+        for pr in self.streams:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+        self.streams = []
+
+    def toggle_live(self) -> None:
+        if self.live_on:
+            self.live_on = False
+            self._stop_streams()
+            self.live_btn.configure(text="🎤 Live mic")
+            self.status.configure(text="Live mic stopped.")
+            return
+        if not which("arecord"):
+            self.status.configure(text="arecord not found. Install alsa-utils.")
+            return
+        self.live_on = True
+        self.live_btn.configure(text="■ Stop live")
+        self.status.configure(text="Live mic on — talk and watch the bars.")
+
+        def go() -> None:
+            for dev in self._capture_devices():
+                threading.Thread(target=self._stream, args=(dev, None, None), daemon=True).start()
+        threading.Thread(target=go, daemon=True).start()
 
     def _make_tone(self, path: Optional[Path] = None, side: str = "") -> None:
         try:
@@ -1260,11 +1369,35 @@ class AudioTestWindow(TestWindow):
         except Exception:
             pass
 
+    def _speaker_device(self) -> Optional[str]:
+        """The laptop's own speakers, not HDMI/DP. On gaming laptops (Dell G15
+        5511, field test 13/12) card 0 is often the NVIDIA HDMI audio, so the
+        default device played into a monitor that isn't there."""
+        if getattr(self, "_spk_dev", None) is not None:
+            return self._spk_dev or None
+        out = run_cmd(["aplay", "-l"], timeout=6)
+        devs = re.findall(r"card (\d+): ([^\n]*?), device (\d+): ([^\n]*)", out)
+        good = [(c, d, f"{n} {dn}") for c, n, d, dn in devs
+                if not re.search(r"HDMI|DisplayPort|\bDP\b|NVidia|NVIDIA", f"{n} {dn}", re.I)]
+        good.sort(key=lambda x: 0 if re.search(r"Analog|ALC|Speaker|Headphone", x[2], re.I) else 1)
+        dev = f"plughw:{good[0][0]},{good[0][1]}" if good else ""
+        for card in sorted({c for c, _, _ in good}):
+            for ctl in ("Master", "Speaker", "Headphone", "PCM", "Front", "Bass Speaker"):
+                subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "90%", "unmute"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            subprocess.run(["amixer", "-q", "-c", card, "sset", "Auto-Mute Mode", "Disabled"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        bb("speaker_setup", devices=out[-800:], chosen=dev or "default",
+           controls=run_cmd(["amixer", "-c", good[0][0], "scontents"], timeout=6)[-1200:] if good else "")
+        self._spk_dev = dev
+        return dev or None
+
     def _player(self) -> Optional[List[str]]:
+        if which("aplay"):
+            dev = self._speaker_device()
+            return ["aplay", "-q"] + (["-D", dev] if dev else [])
         if which("paplay"):
             return ["paplay"]
-        if which("aplay"):
-            return ["aplay", "-q"]
         return None
 
     def play_tone(self, path: Optional[Path] = None, label: str = "") -> None:
@@ -1288,7 +1421,10 @@ class AudioTestWindow(TestWindow):
         if not which("arecord"):
             self.status.configure(text="arecord not found. Install alsa-utils.")
             return
-        self.status.configure(text="Recording 3 seconds...")
+        if self.live_on:
+            self.toggle_live()
+            time.sleep(0.3)
+        self.status.configure(text="Recording 3 seconds... talk now")
         self.update_idletasks()
 
         def level(path: Path) -> int:
@@ -1326,19 +1462,22 @@ class AudioTestWindow(TestWindow):
                 bb("mic_setup", devices=run_cmd(["arecord", "-l"], timeout=6)[-600:],
                    controls=run_cmd(["amixer", "scontents"], timeout=6)[-1500:])
                 targets = [f"plughw:{c},{d}" for c, d in devs] or ["default"]
-                procs = []
+                bufs = {dev: bytearray() for dev in targets}
+                threads = [threading.Thread(target=self._stream, args=(dev, 3, bufs[dev]), daemon=True)
+                           for dev in targets]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10)
+                self._stop_streams()
+                results = []
                 for i, dev in enumerate(targets):
                     out = self.wav_path.with_name(f"mic_test_{i}.wav")
-                    cmd = ["arecord", "-q", "-D", dev, "-d", "3", "-f", "S16_LE", "-r", "48000",
-                           "-c", "2", str(out)]
-                    procs.append((dev, out, subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                                             stderr=subprocess.DEVNULL)))
-                results = []
-                for dev, out, pr in procs:
-                    try:
-                        pr.wait(timeout=10)
-                    except Exception:
-                        pr.kill()
+                    with wave.open(str(out), "wb") as w:
+                        w.setnchannels(2)
+                        w.setsampwidth(2)
+                        w.setframerate(48000)
+                        w.writeframes(bytes(bufs[dev]))
                     try:
                         results.append((level(out), dev, out))
                     except Exception:
@@ -1377,6 +1516,8 @@ class AudioTestWindow(TestWindow):
             self.status.configure(text=f"Playback error: {e}")
 
     def finish(self, result: str) -> None:
+        self.live_on = False
+        self._stop_streams()
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.terminate()
@@ -1409,7 +1550,7 @@ class WebcamTestWindow(TestWindow):
         self.status.pack(anchor="w", padx=18)
         row = ttk.Frame(self, padding=(18, 8))
         row.pack(fill="x")
-        ttk.Button(row, text="Open live preview", style="Action.TButton",
+        ttk.Button(row, text="▶ Live camera (start / stop)", style="Action.TButton",
                    command=self.preview).pack(side="left", padx=4)
         ttk.Button(row, text="Capture snapshot", style="Action.TButton",
                    command=self.capture).pack(side="left", padx=4)
@@ -1424,23 +1565,87 @@ class WebcamTestWindow(TestWindow):
         return str(vids[0]) if vids else None
 
     def preview(self) -> None:
+        """Live picture inside this window (field ask 13/12: see quality and
+        movement, not only a snapshot). ffmpeg streams PPM frames that Tk shows
+        without extra libraries; without ffmpeg, fswebcam refreshes ~1 fps."""
         dev = self._first_video()
         if not dev:
             self.status.configure(text="No /dev/video* device found.")
             return
-        if which("ffplay"):
-            cmd = ["ffplay", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
-                   "-i", dev, "-x", "800", "-y", "600"]
-        elif which("mpv"):
-            cmd = ["mpv", f"av://v4l2:{dev}", "--no-audio"]
-        else:
-            self.status.configure(text="ffplay/mpv not found. Use Capture snapshot instead.")
+        if getattr(self, "live", False):
+            self.live = False
+            self._stop_live()
+            self.status.configure(text="Live preview stopped.")
             return
-        try:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.status.configure(text="Live preview opened in a separate window.")
-        except Exception as e:
-            self.status.configure(text=f"Preview error: {e}")
+        self.live = True
+        self.frame_q: List[bytes] = []
+        self.status.configure(text="Live preview on — move in front of the camera. Press again to stop.")
+        threading.Thread(target=self._live_worker, args=(dev,), daemon=True).start()
+        self.after(80, self._show_frame)
+
+    def _stop_live(self) -> None:
+        pr = getattr(self, "live_proc", None)
+        if pr and pr.poll() is None:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+        self.live_proc = None
+
+    def _live_worker(self, dev: str) -> None:
+        if which("ffmpeg"):
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2", "-i", dev,
+                   "-vf", "fps=15,scale=640:-2", "-f", "image2pipe", "-vcodec", "ppm", "-"]
+            try:
+                self.live_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                f = self.live_proc.stdout
+                while self.live and f:
+                    head = b""
+                    while head.count(b"\n") < 3:          # "P6\nW H\n255\n"
+                        ch = f.read(1)
+                        if not ch:
+                            raise EOFError
+                        head += ch
+                    parts = head.split()
+                    w, h = int(parts[1]), int(parts[2])
+                    body = f.read(w * h * 3)
+                    if len(body) < w * h * 3:
+                        raise EOFError
+                    self.frame_q = [head + body]          # keep only the newest frame
+                return
+            except Exception as e:
+                err = ""
+                try:
+                    err = (self.live_proc.stderr.read() or b"").decode(errors="ignore")[-300:] if self.live_proc else ""
+                except Exception:
+                    pass
+                bb("webcam_live_error", error=str(e), ffmpeg=err)
+        # fallback: snapshots in a loop
+        tmp = Path("/tmp/aether_live.png")
+        while self.live and which("fswebcam"):
+            subprocess.run(["fswebcam", "-q", "-d", dev, "-r", "640x480", "--no-banner", "--png", "1",
+                            str(tmp)], timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if tmp.is_file():
+                self.frame_q = [tmp.read_bytes()]
+
+    def finish(self, result: str) -> None:
+        self.live = False
+        self._stop_live()
+        super().finish(result)
+
+    def _show_frame(self) -> None:
+        if not getattr(self, "live", False):
+            return
+        if self.frame_q:
+            data = self.frame_q.pop()
+            try:
+                import base64
+                img = tk.PhotoImage(data=base64.b64encode(data))   # base64: PPM and PNG on every Tk 8.6
+                self.image_label.configure(image=img, text="")
+                self.image_label.image = img
+            except Exception:
+                pass
+        self.after(60, self._show_frame)
 
     def capture(self) -> None:
         dev = self._first_video()

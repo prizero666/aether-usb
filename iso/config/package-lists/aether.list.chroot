@@ -69,3 +69,4 @@ syslinux
 syslinux-common
 isolinux
 grub-efi-amd64-bin
+ffmpeg
