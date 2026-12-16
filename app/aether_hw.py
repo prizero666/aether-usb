@@ -336,22 +336,34 @@ def _smartctl(dev: str) -> Dict[str, Any]:
         media_errors = int(m.group(1).replace(",", ""))
 
     # SATA attributes
-    m = re.search(r"^\s*9\s+Power_On_Hours\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\w+\s+\w+\s+\w+\s+\w+\s+(\d+)", out, re.M)
+    m = re.search(r"^\s*9\s+Power_On_Hours\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)", out, re.M)
     if m and hours is None:
         hours = int(m.group(1))
-    m = re.search(r"^\s*12\s+Power_Cycle_Count\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\w+\s+\w+\s+\w+\s+\w+\s+(\d+)", out, re.M)
+    m = re.search(r"^\s*12\s+Power_Cycle_Count\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)", out, re.M)
     if m and cycles is None:
         cycles = int(m.group(1))
-    m = re.search(r"^\s*194\s+Temperature_Celsius\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\w+\s+\w+\s+\w+\s+\w+\s+(\d+)", out, re.M)
+    m = re.search(r"^\s*194\s+Temperature_Celsius\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)", out, re.M)
     if m and temp is None:
         temp = int(m.group(1))
-    m = re.search(r"^\s*241\s+Total_LBAs_Written\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\w+\s+\w+\s+\w+\s+\w+\s+(\d+)", out, re.M)
+    # field 16/12: overall PASSED can hide a weakening disk (L340 HDD: 256 uncorrectable, 2 pending)
+    warn: List[str] = []
+    for aid, label in (("5", "reallocated sectors"), ("187", "uncorrectable errors"),
+                       ("197", "pending sectors"), ("198", "offline uncorrectable")):
+        mm = re.search(r"^\s*" + aid + r"\s+\S+\s+0x[0-9A-Fa-f]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)", out, re.M)
+        if mm and int(mm.group(1)) > 0:
+            warn.append(f"{int(mm.group(1))} {label}")
+    if media_errors:
+        warn.append(f"{media_errors} media errors")
+    if warn and health in ("PASSED", "OK"):
+        health = "WARNING"
+    m = re.search(r"^\s*241\s+Total_LBAs_Written\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)", out, re.M)
     if m and written is None:
         written = int(m.group(1)) * 512
 
     return {
         "available": True,
         "health": health,
+        "warnings": warn,
         "power_on_hours": hours,
         "power_cycles": cycles,
         "temperature_c": temp,

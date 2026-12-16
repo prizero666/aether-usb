@@ -155,8 +155,8 @@ def wifi_autoconnect(cfg: Dict[str, Any]) -> None:
         run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
         run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
         out = ""
-        for attempt in range(6):  # the card can take a while to come up after boot
-            time.sleep(5)
+        for attempt in range(24):  # the card can take minutes to come up after boot (L340: ~3 min)
+            time.sleep(10)
             run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
             cmd = ["nmcli", "--wait", "25", "dev", "wifi", "connect", ssid]
             pw = str(cfg.get("wifi_password") or "")
@@ -168,6 +168,22 @@ def wifi_autoconnect(cfg: Dict[str, Any]) -> None:
                 return
         bb("wifi_autoconnect", ok=False, error=out[-300:])
     threading.Thread(target=worker, daemon=True).start()
+
+
+def wifi_connect_once(cfg: Dict[str, Any]) -> bool:
+    ssid = str(cfg.get("wifi_ssid") or "").strip()
+    if not ssid or not which("nmcli"):
+        return False
+    run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+    run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=8)
+    cmd = ["nmcli", "--wait", "25", "dev", "wifi", "connect", ssid]
+    pw = str(cfg.get("wifi_password") or "")
+    if pw:
+        cmd += ["password", pw]
+    out = run_cmd(cmd, timeout=35)
+    ok = "successfully" in out.lower()
+    bb("wifi_reconnect", ok=ok, error="" if ok else out[-200:])
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +395,8 @@ def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, 
         notes.append("SMART health failed")
     elif storage.get("health") == "Warning":
         score -= 8
-        notes.append("SMART warning")
+        why = "; ".join(w for d in (storage.get("disks") or []) for w in ((d.get("smart") or {}).get("warnings") or []))
+        notes.append("SMART warning" + (f" — {why} (disk weakening, plan a replacement)" if why else ""))
 
     score = max(0, min(100, score))
     return score, notes
@@ -584,7 +601,8 @@ def write_reports(report: Dict[str, Any], report_dir: Path, cfg: Dict[str, Any],
             "<div class='disk'>"
             f"<b>{html_escape(disk.get('device'))}</b> · {html_escape(disk.get('size'))} "
             f"{html_escape(disk.get('kind'))} · {html_escape(disk.get('model') or '')}<br>"
-            f"SMART: <b>{html_escape(disk.get('health'))}</b> · "
+            f"SMART: <b>{html_escape(disk.get('health'))}</b>"
+            + (f" ({html_escape(', '.join(sm.get('warnings') or []))})" if sm.get('warnings') else "") + " · "
             f"Hours: {tnum(sm.get('power_on_hours'))} · Cycles: {tnum(sm.get('power_cycles'))} · "
             f"Temp: {tnum(sm.get('temperature_c'), '°C')} · Used: {tnum(sm.get('percentage_used'), '%')}"
             "</div>"
@@ -733,6 +751,11 @@ def bb(kind: str, **data: Any) -> None:
 
 def upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
     res = _upload_report(report, cfg, timeout)
+    if res is not None and res.get("error") and str(cfg.get("wifi_ssid") or "").strip():
+        # some cards (Realtek 8821CE) drop the link minutes after boot — reconnect once and retry
+        bb("upload_retry", error=str(res.get("error"))[:200])
+        wifi_connect_once(cfg)
+        res = _upload_report(report, cfg, timeout)
     if res is not None:
         bb("upload", ok=bool(res.get("ok", True)) and not res.get("error"), error=res.get("error"),
            url_set=bool(cfg.get("api_url")), token_set=bool(str(cfg.get("api_token") or "").strip()))
@@ -740,8 +763,12 @@ def upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 
 
 
 def _upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
-    url = str(cfg.get("api_url") or "").strip()
+    # field 16/12: api_url was left empty in the USB config, so nothing was ever sent —
+    # qr_base_url points to the same aether-intake endpoint
+    url = str(cfg.get("api_url") or cfg.get("qr_base_url") or "").strip()
     if not url or not cfg.get("upload_enabled"):
+        if cfg.get("upload_enabled"):
+            bb("upload", ok=False, error="no api_url / qr_base_url in config")
         return None
     try:
         body = json.dumps(report, ensure_ascii=False).encode("utf-8")
@@ -1639,12 +1666,19 @@ class WebcamTestWindow(TestWindow):
         if self.frame_q:
             data = self.frame_q.pop()
             try:
-                import base64
-                img = tk.PhotoImage(data=base64.b64encode(data))   # base64: PPM and PNG on every Tk 8.6
+                if data[:2] in (b"P6", b"P5"):
+                    # Tk 8.6 reads PPM only as raw bytes; base64 works for PNG/GIF only (field 16/12)
+                    img = tk.PhotoImage(data=data, format="ppm")
+                else:
+                    import base64
+                    img = tk.PhotoImage(data=base64.b64encode(data))
                 self.image_label.configure(image=img, text="")
                 self.image_label.image = img
-            except Exception:
-                pass
+            except Exception as e:
+                if not getattr(self, "_frame_err_logged", False):
+                    self._frame_err_logged = True
+                    bb("webcam_frame_error", error=str(e)[:200], head=repr(data[:16]))
+                    self.status.configure(text=f"Camera works but the preview can't be shown here ({e}). Use Capture snapshot.")
         self.after(60, self._show_frame)
 
     def capture(self) -> None:
