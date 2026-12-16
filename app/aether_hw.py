@@ -103,9 +103,25 @@ def clean(s: Any) -> str:
         return ""
     s = str(s).strip()
     if s.lower() in ("none", "not specified", "to be filled by o.e.m.", "default string",
-                     "unknown", "n/a", "not available", "system serial number"):
+                     "unknown", "n/a", "not available", "system serial number", "invalid",
+                     "system product name", "system version", "not applicable", "0", "123456789"):
         return ""
     return s
+
+
+# Lenovo consumer BIOS codes seen in the field when product_name is blank/INVALID.
+# Only codes we verified on real units (the technician still checks the sticker).
+LENOVO_BIOS_MODELS = {
+    "BGCN": "IdeaPad L340-15IRH Gaming",   # field 16/12 (PF21W4XE, BGCN29WW)
+    "EGCN": "IdeaPad Gaming 3 15IMH05",    # field 16/12 (PF2DYWTZ, EGCN33WW, i7-10750H)
+}
+
+
+def _model_from_bios(brand: str, bios_version: str) -> str:
+    if not brand.upper().startswith("LENOVO") or not bios_version:
+        return ""
+    name = LENOVO_BIOS_MODELS.get(bios_version[:4].upper(), "")
+    return f"{name} (from BIOS {bios_version[:4].upper()})" if name else ""
 
 
 def dmi(key: str) -> str:
@@ -571,6 +587,28 @@ AMD_IGPU_RX = re.compile(r"\b(Raven|Picasso|Renoir|Lucienne|Cezanne|Barcelo|Remb
                          re.I)
 
 
+# Chip code -> laptop card (field 16/12: "NVIDIA Corporation TU117M" = GTX 1650).
+# A code shared by several cards gets "A or B" so the technician confirms it.
+NVIDIA_CODENAMES = {
+    "TU117M": "NVIDIA GeForce GTX 1650",
+    "TU117": "NVIDIA GeForce GTX 1650",
+    "TU116M": "NVIDIA GeForce GTX 1660 Ti",
+    "TU106M": "NVIDIA GeForce RTX 2060",
+    "TU106BM": "NVIDIA GeForce RTX 2060",
+    "TU104M": "NVIDIA GeForce RTX 2070 or RTX 2080",
+    "TU104BM": "NVIDIA GeForce RTX 2070 SUPER or RTX 2080 SUPER",
+    "GA107M": "NVIDIA GeForce RTX 3050",
+    "GA107BM": "NVIDIA GeForce RTX 3050",
+    "GA106M": "NVIDIA GeForce RTX 3060",
+    "GA104M": "NVIDIA GeForce RTX 3070 or RTX 3080",
+    "GP107M": "NVIDIA GeForce GTX 1050 or GTX 1050 Ti",
+    "GP106M": "NVIDIA GeForce GTX 1060",
+    "GP104M": "NVIDIA GeForce GTX 1070",
+    "GP108M": "NVIDIA GeForce MX150 or MX250",
+    "TU117GLM": "NVIDIA T1000 or T1200",
+}
+
+
 def _gpu_name(raw: str) -> Tuple[str, str]:
     """lspci text -> (vendor, canonical name) in the system's spelling:
     "Intel Iris Xe Graphics", "NVIDIA GeForce MX250", "NVIDIA T1200", "NVIDIA Quadro P620",
@@ -598,6 +636,10 @@ def _gpu_name(raw: str) -> Tuple[str, str]:
         return vendor, "Intel Graphics"
     if vendor == "NVIDIA":
         s = re.sub(r"\b(Graphics|Generation)\b", "", s, flags=re.I).strip()
+        if not brs:   # no marketing name from pci.ids — use the chip code (ids / "(rev a1)" ignored)
+            mc = re.search(r"\b((?:TU|GA|GP|AD|GM)\d{3}[A-Z]*)\b", raw)
+            if mc and mc.group(1).upper() in NVIDIA_CODENAMES:
+                return vendor, NVIDIA_CODENAMES[mc.group(1).upper()]
         u = s.upper()
         if re.match(r"(GEFORCE )?(MX\d|\d{3}MX|GTX|RTX \d{4}\b(?! ADA))", u) and not re.match(r"RTX (3000|4000|5000)$", u):
             s = "GeForce " + re.sub(r"^GeForce\s*", "", s, flags=re.I)
@@ -674,6 +716,7 @@ def gpu_info() -> Dict[str, Any]:
                     card["memory"], card["memory_source"] = _fmt_bytes_gb(vt), "driver"
                 else:
                     size, confirm = _vram_lookup(vendor, clean)
+                    confirm = confirm or " or " in clean   # chip code shared by two cards
                     # one chip sold under several names (lspci "540X/550X/630") -> the technician confirms
                     if "/" in (re.findall(r"\[([^\]]+)\]", name) or [""])[-1]:
                         confirm = True
@@ -1115,6 +1158,8 @@ def collect_all(include_smart: bool = True) -> Dict[str, Any]:
     version = dmi("product_version")
     if brand.upper().startswith("LENOVO") and version and re.search(r"[A-Za-z]{3,}", version):
         model = version  # "ThinkPad T14 Gen 1" instead of "20S0000GUS"
+    if model == "N/A":
+        model = _model_from_bios(brand, dmi("bios_version")) or "N/A (not set in BIOS)"
     serial = dmi("product_serial") or dmi("chassis_serial") or "N/A"
     uuid = dmi("product_uuid") or "N/A"
     board = dmi("board_name") or "N/A"
