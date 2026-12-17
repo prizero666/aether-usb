@@ -27,6 +27,7 @@ lb clean --purge || true
 # The app lives in ../app; the ISO ships a copy.  Always refresh it so an
 # edit in app/ cannot be left out of the ISO.
 cp -f ../app/aether_diag.py ../app/aether_hw.py ../app/aether_qr.py ../app/aether_config.json \
+      ../app/aether_update.py ../app/aether_launch.py ../app/VERSION \
       config/includes.chroot/opt/aether/
 
 lb config \

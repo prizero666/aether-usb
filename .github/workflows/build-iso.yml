@@ -9,6 +9,8 @@ on:
     paths:
       - "iso/**"
       - "app/**"
+      - "usb/Update-Aether.cmd"
+      - "usb/update_aether.ps1"
       - ".github/workflows/build-iso.yml"
 
 permissions:
@@ -48,6 +50,9 @@ jobs:
           chmod +x iso/config/hooks/live/*.hook.* || true
           chmod +x iso/config/includes.chroot/usr/local/sbin/* || true
 
+      - name: Stamp app version
+        run: echo "v0.1.${{ github.run_number }}" > app/VERSION
+
       - name: Build ISO
         working-directory: iso
         run: sudo -E ./build.sh
@@ -57,6 +62,32 @@ jobs:
           ls -lh iso/Aether-Diagnostics.iso
           cat iso/Aether-Diagnostics.iso.sha256
 
+      - name: Make online app update bundle
+        run: |
+          tar --owner=0 --group=0 --numeric-owner -czf iso/aether-app.tar.gz -C app \
+            aether_diag.py aether_hw.py aether_qr.py aether_update.py aether_launch.py VERSION
+          python3 - <<'EOF'
+          import hashlib, json, os
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for b in iter(lambda: f.read(1 << 20), b""):
+                      h.update(b)
+              return h.hexdigest()
+          m = {
+              "version": open("app/VERSION").read().strip(),
+              "file": "aether-app.tar.gz",
+              "sha256": sha("iso/aether-app.tar.gz"),
+              "min_iso": open("app/MIN_ISO").read().strip(),
+              "iso_file": "Aether-Diagnostics.iso",
+              "iso_size": os.path.getsize("iso/Aether-Diagnostics.iso"),
+              "iso_sha256": sha("iso/Aether-Diagnostics.iso"),
+          }
+          json.dump(m, open("iso/app-version.json", "w"), indent=2)
+          print(json.dumps(m, indent=2))
+          EOF
+          cp usb/Update-Aether.cmd usb/update_aether.ps1 iso/
+
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
@@ -64,6 +95,8 @@ jobs:
           path: |
             iso/Aether-Diagnostics.iso
             iso/Aether-Diagnostics.iso.sha256
+            iso/aether-app.tar.gz
+            iso/app-version.json
           if-no-files-found: error
           compression-level: 0
 
@@ -76,6 +109,10 @@ jobs:
           files: |
             iso/Aether-Diagnostics.iso
             iso/Aether-Diagnostics.iso.sha256
+            iso/aether-app.tar.gz
+            iso/app-version.json
+            iso/Update-Aether.cmd
+            iso/update_aether.ps1
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

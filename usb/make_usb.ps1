@@ -327,6 +327,12 @@ Write-Ok "ventoy\autounattend-win11.xml  (edition: $edition)"
 Copy-Item $configSource (Join-Path $target "aether_config.json") -Force
 Write-Ok "aether_config.json  (source: $configSource)"
 
+# Online updater: double-click Update-Aether.cmd on the USB from any Windows PC with internet.
+foreach ($f in @("Update-Aether.cmd", "update_aether.ps1")) {
+    $src = Join-Path $PSScriptRoot $f
+    if (Test-Path $src) { Copy-Item $src (Join-Path $target $f) -Force; Write-Ok $f }
+}
+
 $readme = Join-Path $Root "docs\README-FIRST.txt"
 if (Test-Path $readme) {
     Copy-Item $readme (Join-Path $target "README-FIRST.txt") -Force

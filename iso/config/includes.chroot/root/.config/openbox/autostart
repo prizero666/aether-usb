@@ -7,4 +7,5 @@ xset -b
 
 # A tiny delay lets the panel and input devices settle.
 sleep 1
-exec python3 /opt/aether/aether_diag.py >>/tmp/aether-ui.log 2>&1
+# The launcher starts the newest good copy: an online update on the USB, else /opt/aether.
+exec python3 /opt/aether/aether_launch.py >>/tmp/aether-ui.log 2>&1
