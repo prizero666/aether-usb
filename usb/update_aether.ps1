@@ -10,8 +10,11 @@ $ErrorActionPreference = "Stop"
 $Repo = "prizero666/aether-usb"
 $Latest = "https://github.com/$Repo/releases/latest/download"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# Keep whatever name ventoy.json points at (GRUB2-mode USBs use the _VTGRUB2 name).
 $Iso = Join-Path $Root "Aether-Diagnostics.iso"
-$Part = Join-Path $Root "Aether-Diagnostics.iso.download"
+$Grub2Iso = Join-Path $Root "Aether-Diagnostics_VTGRUB2.iso"
+if ((-not (Test-Path $Iso)) -and (Test-Path $Grub2Iso)) { $Iso = $Grub2Iso }
+$Part = "$Iso.download"
 $Stamp = Join-Path $Root "aether-iso-version.txt"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
