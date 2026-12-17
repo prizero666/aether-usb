@@ -70,7 +70,18 @@ except Exception:
     import aether_qr as aqr  # type: ignore
 
 APP_NAME = "AETHER DIAGNOSTICS"
-APP_VERSION = "2.0"
+def _read_app_version() -> str:
+    for d in (os.environ.get("AETHER_APP_DIR"), str(Path(__file__).resolve().parent)):
+        try:
+            v = (Path(d) / "VERSION").read_text(encoding="utf-8").strip() if d else ""
+            if v:
+                return v
+        except Exception:
+            pass
+    return "dev"
+
+
+APP_VERSION = _read_app_version()
 STORE_NAME = "PRIZERO ELECTRONICS"
 BRAND = "#F97316"
 BG = "#0B1220"
@@ -124,6 +135,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Store Wi-Fi: Aether joins it at start so the report uploads by itself.
     "wifi_ssid": "",
     "wifi_password": "",
+    # Online app update from the GitHub release (aether_update.py).
+    "auto_update": True,
 }
 
 
@@ -2128,6 +2141,7 @@ class AetherApp(tk.Tk):
            upload=bool(cfg.get("upload_enabled")), token_set=bool(str(cfg.get("api_token") or "").strip()),
            cmdline=Path("/proc/cmdline").read_text().strip() if Path("/proc/cmdline").exists() else "")
         wifi_autoconnect(cfg)
+        self.start_update_check()
         self.report_callback_exception = lambda et, ev, tb: bb(
             "tk_exception", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
         self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -2290,6 +2304,41 @@ class AetherApp(tk.Tk):
                 fh.write(line)
         except Exception:
             pass
+
+    def start_update_check(self) -> None:
+        """Download a newer app in the background; it starts at the next boot."""
+        if not self.cfg.get("auto_update", True) or not is_linux():
+            return
+        try:
+            import aether_update as up  # type: ignore
+        except Exception as exc:
+            bb("update_check", ok=False, error=f"no updater: {exc}")
+            return
+        iso_v = os.environ.get("AETHER_ISO_VERSION") or up.read_version(Path("/opt/aether"))
+
+        def worker() -> None:
+            last = ""
+            for _ in range(40):  # ~40 minutes: Wi-Fi can take a while after boot
+                time.sleep(60)
+                try:
+                    res = up.check_and_download(self.report_dir, APP_VERSION, iso_v,
+                                                log=lambda ev, **kw: bb(ev, **kw))
+                except (OSError, ValueError) as exc:  # offline, timeout, bad download
+                    last = str(exc)[-200:]
+                    if isinstance(exc, ValueError):
+                        bb("update_check", ok=False, error=last)
+                        return
+                    continue
+                except Exception as exc:
+                    bb("update_check", ok=False, error=str(exc)[-200:])
+                    return
+                bb("update_check", ok=True, running=APP_VERSION, **res)
+                if res.get("status") == "ready":
+                    self.msg_q.put(("log", (f"Update {res['latest']} downloaded — it starts next time Aether boots. "
+                                            f"تحديث {res['latest']} نزل — هيشتغل المرة الجاية.", "ok")))
+                return
+            bb("update_check", ok=False, error=f"offline: {last}")
+        threading.Thread(target=worker, daemon=True).start()
 
     def _tick(self) -> None:
         if self.closed:
