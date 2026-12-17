@@ -67,8 +67,12 @@ if ($drive.Free + $partSize -lt $need) {
 
 Say ""
 Say ("  Downloading Aether {0} ({1:N0} MB)..." -f $m.version, ($m.iso_size / 1MB)) Cyan
-try { Download "https://github.com/$Repo/releases/download/$($m.version)/$($m.iso_file)" $Part }
-catch { Fail $_.Exception.Message }
+# A finished download left by an earlier run is only re-checked, not fetched again
+# (resuming a complete file makes the server answer 416).
+if (-not ((Test-Path $Part) -and (Get-Item $Part).Length -eq [int64]$m.iso_size)) {
+    try { Download "https://github.com/$Repo/releases/download/$($m.version)/$($m.iso_file)" $Part }
+    catch { Fail $_.Exception.Message }
+}
 
 Say "  Checking the file..."
 $got = Get-Sha256 $Part
@@ -78,6 +82,7 @@ if ($got -ne ([string]$m.iso_sha256).ToLower()) {
 }
 
 $old = "$Iso.old"
+Remove-Item $old -Force -ErrorAction SilentlyContinue
 try {
     if (Test-Path $Iso) { Move-Item $Iso $old -Force }
     Move-Item $Part $Iso -Force
