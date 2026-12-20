@@ -108,6 +108,7 @@ STEP_ORDER = [
     ("Wi-Fi", "Wi-Fi", False),
     ("Bluetooth", "Bluetooth", False),
     ("USB", "USB ports", False),
+    ("Storage", "Hard disk health", True),
     ("Battery", "Battery & Charger", True),
 ]
 
@@ -411,6 +412,11 @@ def compute_score(specs: Dict[str, Any], results: Dict[str, str]) -> Tuple[int, 
         why = "; ".join(w for d in (storage.get("disks") or []) for w in ((d.get("smart") or {}).get("warnings") or []))
         notes.append("SMART warning" + (f" — {why} (disk weakening, plan a replacement)" if why else ""))
 
+    life = storage.get("life_percent")
+    if isinstance(life, int) and life < 50:
+        score -= 5 if life >= 20 else 12
+        notes.append(f"SSD life left {life}% (wear)")
+
     score = max(0, min(100, score))
     return score, notes
 
@@ -488,7 +494,7 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
 
 QR_TEST_CODES = {"LCD": "lcd", "Keyboard": "kb", "Touchpad": "tp", "Speakers": "spk", "Microphone": "mic",
                  "Webcam": "cam", "FaceIR": "ir", "Fingerprint": "fp", "Touchscreen": "ts",
-                 "Wi-Fi": "wifi", "Bluetooth": "bt", "USB": "usb", "Battery": "bat"}
+                 "Wi-Fi": "wifi", "Bluetooth": "bt", "USB": "usb", "Storage": "hdd", "Battery": "bat"}
 
 
 def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
@@ -507,6 +513,8 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "gpu": s.get("gpu", {}).get("summary"),
         "screen": s.get("screen", {}).get("summary"),
         "bat": s.get("battery", {}).get("health_percent"),
+        "dlife": s.get("storage", {}).get("life_percent"),
+        "dhealth": s.get("storage", {}).get("health"),
         "grade": report.get("grade"),
         "score": report.get("score"),
         "verdict": report.get("verdict"),
@@ -617,7 +625,7 @@ def write_reports(report: Dict[str, Any], report_dir: Path, cfg: Dict[str, Any],
             f"SMART: <b>{html_escape(disk.get('health'))}</b>"
             + (f" ({html_escape(', '.join(sm.get('warnings') or []))})" if sm.get('warnings') else "") + " · "
             f"Hours: {tnum(sm.get('power_on_hours'))} · Cycles: {tnum(sm.get('power_cycles'))} · "
-            f"Temp: {tnum(sm.get('temperature_c'), '°C')} · Used: {tnum(sm.get('percentage_used'), '%')}"
+            f"Temp: {tnum(sm.get('temperature_c'), '°C')} · Life left: {tnum(sm.get('life_percent'), '%')}"
             "</div>"
         )
     if not disk_html:
@@ -2070,6 +2078,72 @@ class USBTestWindow(RadioTestWindow):
         return out
 
 
+def disk_verdict(disk: Dict[str, Any]) -> Tuple[str, str, str]:
+    """(label, colour, suggested) for one disk: Good / Weak / Bad."""
+    sm = disk.get("smart") or {}
+    health = str(disk.get("health") or "N/A").upper()
+    life = sm.get("life_percent")
+    if health == "FAILED" or (isinstance(life, int) and life < 10):
+        return "BAD - replace the disk", RED, "Failed"
+    if health == "WARNING" or (isinstance(life, int) and life < 50):
+        return "WEAK - works now, plan a replacement", YELLOW, "Passed"
+    if health in ("PASSED", "OK"):
+        return "GOOD", GREEN, "Passed"
+    return "UNKNOWN - disk does not report SMART", MUTED, "Passed"
+
+
+class StorageTestWindow(TestWindow):
+    """Disk health, like CrystalDiskInfo: one line per disk with a coloured verdict."""
+
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Hard disk health", "820x560")
+        self.header("HARD DISK HEALTH", "Read from the disk itself (SMART). Nothing is written to the disk.")
+        st = parent.specs.get("storage", {}) or {}
+        disks = st.get("disks") or []
+        self._suggest = "Passed"
+        if not disks:
+            ttk.Label(self, text=f"No internal disk: {st.get('summary') or 'not found'}",
+                      style="SpecValue.TLabel").pack(anchor="w", padx=18, pady=6)
+            self._suggest = "Failed"
+        for disk in disks:
+            sm = disk.get("smart") or {}
+            label, colour, sug = disk_verdict(disk)
+            if sug == "Failed":
+                self._suggest = "Failed"
+            box = tk.Frame(self, bg=BG2, highlightbackground=colour,
+                           highlightthickness=2)
+            box.pack(fill="x", padx=18, pady=6)
+            life = sm.get("life_percent")
+            big = f"{life}%" if isinstance(life, int) else label.split(" ")[0]
+            tk.Label(box, text=big, fg=colour, bg=box["bg"], font=("DejaVu Sans", 30, "bold"),
+                     width=6).pack(side="left", padx=10, pady=8)
+            info = tk.Frame(box, bg=box["bg"])
+            info.pack(side="left", fill="x", expand=True, pady=6)
+            tk.Label(info, text=label, fg=colour, bg=box["bg"], font=("DejaVu Sans", 14, "bold"),
+                     anchor="w").pack(fill="x")
+            kind = disk.get("kind") or ""
+            if (disk.get("transport") or "") == "nvme":
+                kind = "NVMe SSD"
+            lines = [
+                f"{disk.get('size')} {kind} · {disk.get('model') or ''}".strip(" ·"),
+                (f"Life left: {life}%" if isinstance(life, int)
+                 else "Life left: not reported (normal for HDDs)") + f" · SMART: {disk.get('health')}",
+                f"Power-on hours: {sm.get('power_on_hours') if sm.get('power_on_hours') is not None else 'N/A'}"
+                f" · Power cycles: {sm.get('power_cycles') if sm.get('power_cycles') is not None else 'N/A'}"
+                f" · Temp: {str(sm.get('temperature_c')) + ' C' if sm.get('temperature_c') is not None else 'N/A'}",
+            ]
+            if sm.get("warnings"):
+                lines.append("Problems: " + "; ".join(sm.get("warnings")))
+            for ln in lines:
+                tk.Label(info, text=ln, fg=TEXT, bg=box["bg"], font=("DejaVu Sans", 11),
+                         anchor="w", justify="left").pack(fill="x")
+        ttk.Label(self, text="Green = good · Yellow = weak (sell, but tell the buyer / plan a replacement) · "
+                             "Red = replace the disk", style="Muted.TLabel").pack(anchor="w", padx=18, pady=(10, 0))
+        ttk.Label(self, text=f"Suggested result: {self._suggest}", style="Muted.TLabel").pack(
+            anchor="w", padx=18, pady=(4, 0))
+        self.footer()
+
+
 class BatteryTestWindow(TestWindow):
     def __init__(self, parent: "AetherApp"):
         super().__init__(parent, "Battery & Charger", "760x520")
@@ -2502,6 +2576,8 @@ class AetherApp(tk.Tk):
                 window = BluetoothTestWindow(self)
             elif key == "USB":
                 window = USBTestWindow(self)
+            elif key == "Storage":
+                window = StorageTestWindow(self)
             elif key == "Battery":
                 window = BatteryTestWindow(self)
         except Exception:
@@ -2744,7 +2820,7 @@ class AetherApp(tk.Tk):
         self.results = {
             "LCD": "Passed", "Keyboard": "Passed", "Touchpad": "Passed",
             "Speakers": "Passed", "Microphone": "Passed", "Webcam": "Passed", "Wi-Fi": "Passed",
-            "Bluetooth": "Passed", "USB": "Passed", "Battery": "Passed",
+            "Bluetooth": "Passed", "USB": "Passed", "Storage": "Passed", "Battery": "Passed",
         }
         self.device_label.configure(text="DEMO · HP EliteBook 840 G8 · SN DEMO1234")
         self.report = make_report(self.specs, self.results, self.cfg,
@@ -2869,7 +2945,7 @@ def demo_specs() -> Dict[str, Any]:
                 "slots_used": 2, "slots_total": 2},
         "storage": {"total_bytes": 512110190592, "total": "512.1 GB",
                     "summary": "512.1 GB SSD (Samsung MZVLB512HBJQ-000H1)",
-                    "health": "Passed",
+                    "health": "Passed", "life_percent": 96,
                     "disks": [{"device": "/dev/nvme0n1", "name": "nvme0n1",
                                "size_bytes": 512110190592, "size": "512.1 GB",
                                "model": "Samsung MZVLB512HBJQ-000H1", "serial": "S4DEMO",
@@ -2877,7 +2953,7 @@ def demo_specs() -> Dict[str, Any]:
                                "health": "PASSED",
                                "smart": {"available": True, "health": "PASSED",
                                          "power_on_hours": 1420, "power_cycles": 210,
-                                         "temperature_c": 36, "percentage_used": 4,
+                                         "temperature_c": 36, "percentage_used": 4, "life_percent": 96,
                                          "available_spare": 100, "bytes_written": 8123456789,
                                          "media_errors": 0, "raw": ""}}]},
         "gpu": {"adapters": ["Intel Corporation TigerLake-LP GT2 [Iris Xe Graphics]"],

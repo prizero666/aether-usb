@@ -372,6 +372,17 @@ def _smartctl(dev: str) -> Dict[str, Any]:
         warn.append(f"{media_errors} media errors")
     if warn and health in ("PASSED", "OK"):
         health = "WARNING"
+    # life left %: NVMe = 100 - Percentage Used; SATA SSD = normalized value of its wear attribute.
+    # HDDs have no wear counter -> None (judged by health + warnings only).
+    life = None
+    if used_pct is not None:
+        life = max(0, min(100, 100 - used_pct))
+    else:
+        for aid in ("231", "169", "233", "202", "177"):
+            mm = re.search(r"^\s*" + aid + r"\s+\S+\s+0x[0-9A-Fa-f]+\s+(\d+)\s+\d+\s+\d+", out, re.M)
+            if mm and 0 < int(mm.group(1)) <= 100:
+                life = int(mm.group(1))
+                break
     m = re.search(r"^\s*241\s+Total_LBAs_Written\s+0x[0-9A-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)", out, re.M)
     if m and written is None:
         written = int(m.group(1)) * 512
@@ -384,6 +395,7 @@ def _smartctl(dev: str) -> Dict[str, Any]:
         "power_cycles": cycles,
         "temperature_c": temp,
         "percentage_used": used_pct,
+        "life_percent": life,
         "available_spare": spare,
         "bytes_written": written,
         "media_errors": media_errors,
@@ -486,6 +498,8 @@ def storage_info() -> Dict[str, Any]:
             "VMD": "HIDDEN by Intel VMD in BIOS - turn VMD off",
             "NVME_NO_DISK": "NVMe slot found but no disk answers",
         }.get(hidden, "No internal disk found"),
+        "life_percent": min((d["smart"].get("life_percent") for d in disks
+                             if (d.get("smart") or {}).get("life_percent") is not None), default=None),
         "health": "Passed" if disks and all(d["health"] in ("PASSED", "OK") for d in disks) else
                   ("Failed" if any(d["health"] == "FAILED" for d in disks) else "Warning"),
     }
