@@ -1231,6 +1231,64 @@ class TouchpadTestWindow(TestWindow):
 # audio test
 # ---------------------------------------------------------------------------
 
+def mic_sources(scontents: str) -> List[Tuple[str, str]]:
+    """Mic inputs of one card that exclude each other, built-in first.
+
+    Realtek codecs expose them either as capture switches in one exclusive
+    group ("cap" on one turns the others off) or as an "Input Source" enum.
+    Returns [(kind, name)], kind = "switch" | "enum".  Field log 9/12
+    (Latitude 7410): we ended on "Headset Mic", so the built-in mic was off.
+    """
+    found: List[Tuple[str, str]] = []
+    for block in re.split(r"(?=^Simple mixer control )", scontents, flags=re.M):
+        m = re.match(r"Simple mixer control '([^']+)',(\d+)", block)
+        if not m:
+            continue
+        name, idx = m.group(1), m.group(2)
+        caps = re.search(r"Capabilities:(.*)", block)
+        if caps and "cswitch-exclusive" in caps.group(1):
+            found.append(("switch", f"{name},{idx}" if idx != "0" else name))
+        elif name == "Input Source":
+            items = re.search(r"Items:(.*)", block)
+            for it in re.findall(r"'([^']+)'", items.group(1) if items else ""):
+                if ("enum", it) not in found:
+                    found.append(("enum", it))
+
+    def rank(src: Tuple[str, str]) -> int:
+        n = src[1].lower()
+        if "internal" in n or "digital" in n or "dmic" in n:
+            return 0
+        if n.startswith("mic"):
+            return 1
+        if "headset" in n:
+            return 2
+        return 3 if "mic" in n else 4           # Line / Stereo Mix / CD last
+    return sorted((x for x in found if "mix" not in x[1].lower()), key=rank)
+
+
+def mic_signal(raw: bytes, channels: int = 2, rate: int = 48000) -> Tuple[float, float]:
+    """(loudest 100 ms, quietest 100 ms) RMS of the best channel, DC removed."""
+    import struct
+    vals = struct.unpack("<" + "h" * (len(raw) // 2), raw[:len(raw) // 2 * 2])
+    win = rate // 10
+    best = (0.0, 0.0)
+    for ch in range(channels):
+        part = vals[ch::channels][win * 2:]     # skip the switch-on click
+        rms = []
+        for k in range(0, len(part) - win + 1, win):
+            w = part[k:k + win:4]
+            mean = sum(w) / len(w)
+            rms.append((sum((x - mean) ** 2 for x in w) / len(w)) ** 0.5)
+        if rms and max(rms) > best[0]:
+            best = (max(rms), min(rms))
+    return best
+
+
+def mic_heard(loud: float, quiet: float) -> bool:
+    """Clear level, or a quiet mic (AMD DMIC has no gain) that follows the voice."""
+    return loud >= 164 or (loud >= 12 and loud >= 4 * max(quiet, 1.0))
+
+
 class AudioTestWindow(TestWindow):
     """mode="speakers": tone left then right.  mode="mic": record 3 s, show
     the level, play it back.  Separate tests so a laptop with good speakers
@@ -1283,6 +1341,9 @@ class AudioTestWindow(TestWindow):
         self.level = ttk.Progressbar(self, maximum=100)
         self.mic_level = 0.0          # 0..100, written by the capture threads
         self.mic_peak = 0.0
+        self.mic_try = 0              # which mic input to select (0 = built-in first)
+        self.mic_choices = 1
+        self.mic_source = ""
         self.streams: List[subprocess.Popen] = []
         self.live_on = False
         if mode == "mic":
@@ -1296,17 +1357,32 @@ class AudioTestWindow(TestWindow):
 
     # -- live microphone meter ------------------------------------------------
     def _capture_devices(self) -> List[str]:
-        devs = re.findall(r"card (\d+):.*?device (\d+):", run_cmd(["arecord", "-l"], timeout=6))
+        """Unmute capture and select ONE mic input per card (built-in first)."""
+        def mix(card: str, *args: str) -> None:
+            subprocess.run(["amixer", "-q", "-c", card, "sset", *args],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        listing = run_cmd(["arecord", "-l"], timeout=6)
+        devs = re.findall(r"card (\d+):.*?device (\d+):", listing)
+        chosen = {}
+        self.mic_choices = 1
         for card in sorted({c for c, _ in devs}):
+            sources = mic_sources(run_cmd(["amixer", "-c", card, "scontents"], timeout=6))
+            exclusive = {n for k, n in sources if k == "switch"}
             for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1", "Mic Boost",
-                        "Internal Mic Boost", "Headset Mic"):
-                subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%", "cap", "unmute"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-            for src in ("Internal Mic", "Mic"):
-                r = subprocess.run(["amixer", "-q", "-c", card, "sset", "Input Source", src],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-                if r.returncode == 0:
-                    break
+                        "Internal Mic Boost"):
+                if ctl not in exclusive:
+                    mix(card, ctl, "80%", "cap", "unmute")
+            if sources:
+                kind, name = sources[self.mic_try % len(sources)]
+                if kind == "switch":
+                    mix(card, name, "cap")
+                else:
+                    mix(card, "Input Source", name)
+                chosen[card] = name
+                self.mic_choices = max(self.mic_choices, len(sources))
+        self.mic_source = " / ".join(chosen.values())
+        bb("mic_setup", devices=listing[-600:], source=chosen, attempt=self.mic_try,
+           controls=run_cmd(["amixer", "-c", devs[0][0], "scontents"], timeout=6)[-3000:] if devs else "")
         return [f"plughw:{c},{d}" for c, d in devs] or ["default"]
 
     def _stream(self, dev: str, seconds: Optional[float], sink: Optional[bytearray]) -> None:
@@ -1330,8 +1406,16 @@ class AudioTestWindow(TestWindow):
                     sink.extend(data)
                 n = len(data) // 2
                 vals = struct.unpack("<" + "h" * n, data[:n * 2])
-                rms = (sum(v * v for v in vals[::4]) / max(1, len(vals[::4]))) ** 0.5
-                lvl = min(100.0, rms / 32768 * 400)
+                part = vals[::4]                  # left channel, every 2nd frame
+                other = vals[1::4]
+                rms = 0.0
+                for p in (part, other):
+                    if p:
+                        mean = sum(p) / len(p)
+                        rms = max(rms, (sum((v - mean) ** 2 for v in p) / len(p)) ** 0.5)
+                # dB scale (-66..-6 dBFS): speech on a quiet mic must still move the bars
+                import math
+                lvl = max(0.0, min(100.0, (20 * math.log10(max(rms, 1.0) / 32768) + 66) / 60 * 100))
                 self.mic_level = max(self.mic_level * 0.6, lvl)
         except Exception:
             pass
@@ -1475,41 +1559,13 @@ class AudioTestWindow(TestWindow):
         self.status.configure(text="Recording 3 seconds... talk now")
         self.update_idletasks()
 
-        def level(path: Path) -> int:
-            import struct
-            with wave.open(str(path), "rb") as w:
-                raw = w.readframes(w.getnframes())
-                ch = max(1, w.getnchannels())
-            samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
-            # loudest channel: a 4-channel DMIC can have silent slots
-            best = 0.0
-            for c in range(ch):
-                part = samples[c::ch]
-                if part:
-                    best = max(best, (sum(x * x for x in part) / len(part)) ** 0.5)
-            return min(100, int(best / 32768 * 400))
-
         def worker() -> None:
             # Laptops (10th gen+ Intel) often have the built-in mic on a
             # separate PCM (SOF DMIC, e.g. hw:0,6), not the default one.
             # Record every capture device at once and keep the loudest.
             # Field test 9/12: the 7410 mic "failed" on the default device.
             try:
-                devs = re.findall(r"card (\d+):.*?device (\d+):", run_cmd(["arecord", "-l"], timeout=6))
-                for card in sorted({c for c, _ in devs}):
-                    for ctl in ("Capture", "Mic", "Internal Mic", "Dmic0", "Dmic1", "Mic Boost",
-                                "Internal Mic Boost", "Headset Mic"):
-                        subprocess.run(["amixer", "-q", "-c", card, "sset", ctl, "80%", "cap", "unmute"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-                    # Dell/HP Realtek codecs: the built-in mic is an "Input Source" choice
-                    for src in ("Internal Mic", "Mic"):
-                        r = subprocess.run(["amixer", "-q", "-c", card, "sset", "Input Source", src],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-                        if r.returncode == 0:
-                            break
-                bb("mic_setup", devices=run_cmd(["arecord", "-l"], timeout=6)[-600:],
-                   controls=run_cmd(["amixer", "scontents"], timeout=6)[-1500:])
-                targets = [f"plughw:{c},{d}" for c, d in devs] or ["default"]
+                targets = self._capture_devices()
                 bufs = {dev: bytearray() for dev in targets}
                 threads = [threading.Thread(target=self._stream, args=(dev, 3, bufs[dev]), daemon=True)
                            for dev in targets]
@@ -1526,15 +1582,26 @@ class AudioTestWindow(TestWindow):
                         w.setsampwidth(2)
                         w.setframerate(48000)
                         w.writeframes(bytes(bufs[dev]))
-                    try:
-                        results.append((level(out), dev, out))
-                    except Exception:
-                        results.append((0, dev, out))
-                results.sort(reverse=True)
-                pct, dev, out = results[0]
+                    loud, quiet = mic_signal(bytes(bufs[dev]))
+                    results.append((loud, quiet, dev, bytes(bufs[dev]), out))
+                results.sort(key=lambda x: (mic_heard(x[0], x[1]), x[0]), reverse=True)
+                loud, quiet, dev, raw, out = results[0]
+                heard = mic_heard(loud, quiet)
+                if heard and loud < 1500:       # quiet mic: raise it so playback is audible
+                    import array
+                    gain = min(60.0, 3000 / loud)
+                    boosted = array.array("h", (max(-32768, min(32767, int(v * gain)))
+                                                for v in array.array("h", raw[:len(raw) // 2 * 2])))
+                    with wave.open(str(out), "wb") as w:
+                        w.setnchannels(2)
+                        w.setsampwidth(2)
+                        w.setframerate(48000)
+                        w.writeframes(boosted.tobytes())
+                pct = min(100, int(loud / 32768 * 400))
                 shutil.copyfile(out, self.wav_path)
-                bb("mic_devices", levels={d: l for l, d, _ in results}, chosen=dev)
-                self.after(0, lambda: self._record_done(pct, dev))
+                bb("mic_devices", levels={x[2]: [round(x[0]), round(x[1])] for x in results},
+                   chosen=dev, heard=heard, source=self.mic_source)
+                self.after(0, lambda: self._record_done(pct, dev, heard))
             except Exception as e:
                 msg = str(e)
                 bb("mic_error", error=msg)
@@ -1542,12 +1609,18 @@ class AudioTestWindow(TestWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _record_done(self, pct: int, dev: str = "") -> None:
-        self.level["value"] = pct
-        if pct >= 2:
-            self.status.configure(text=f"Recording OK ({dev}) — signal level {pct}%. Play it back to confirm.")
+    def _record_done(self, pct: int, dev: str = "", heard: bool = True) -> None:
+        self.level["value"] = max(pct, 5) if heard else pct
+        name = self.mic_source or dev
+        if heard:
+            self.status.configure(text=f"Recording OK ({name}). Play it back to confirm.")
+        elif self.mic_choices > 1 and self.mic_try + 1 < self.mic_choices:
+            self.mic_try += 1
+            self.status.configure(
+                text=f"Nothing heard on {name}. Switched to the next mic input: press Record and talk again.")
         else:
-            self.status.configure(text="Recording is almost silent. Check the microphone / mute key.")
+            self.mic_try = 0
+            self.status.configure(text="Nothing heard on any mic input. Check the mic mute key (F4 / Fn), then try again.")
 
     def play_recording(self) -> None:
         if not self.wav_path.is_file():
