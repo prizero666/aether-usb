@@ -770,12 +770,155 @@ def bb(kind: str, **data: Any) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# clock: laptops stored without power lose their clock (field 22/12: 13 of 13
+# laptops showing April never uploaded — HTTPS rejects a date months in the past)
+# ---------------------------------------------------------------------------
+
+CLOCK: Dict[str, Any] = {}
+_CLOCK_LOCK = threading.Lock()
+CLOCK_FLOOR = 1796083200  # 1 Dec 2026: no answer older than this app can be right
+TIME_URLS = ("http://connectivitycheck.gstatic.com/generate_204", "http://www.google.com/",
+             "http://deb.debian.org/")
+
+
+def network_time(timeout: float = 5.0) -> Optional[float]:
+    """Time from the Date header over plain HTTP (HTTPS cannot work before the clock is right)."""
+    import http.client
+    from email.utils import parsedate_to_datetime
+    from urllib.parse import urlsplit
+    for url in TIME_URLS:
+        u = urlsplit(url)
+        conn = http.client.HTTPConnection(u.hostname or "", u.port or 80, timeout=timeout)
+        try:
+            conn.request("HEAD", u.path or "/", headers={"User-Agent": "Aether"})
+            ts = parsedate_to_datetime(conn.getresponse().getheader("Date") or "").timestamp()
+            if ts >= CLOCK_FLOOR:
+                return ts
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    return None
+
+
+def _write_rtc(ts: float) -> bool:
+    """Save the time in the laptop's own clock so the next boot starts right."""
+    try:
+        import fcntl
+        import struct
+        g = time.gmtime(ts)
+        with open("/dev/rtc0", "rb") as fh:
+            fcntl.ioctl(fh, 0x4024700A, struct.pack("9i", g.tm_sec, g.tm_min, g.tm_hour, g.tm_mday,
+                                                     g.tm_mon - 1, g.tm_year - 1900, 0, 0, 0))
+        return True
+    except Exception:
+        return False
+
+
+def fix_clock() -> bool:
+    """Correct a clock that is more than a day behind.  True when it was changed.
+
+    Only forward: Tk timers follow the wall clock, so moving it back would freeze the window.
+    """
+    if not is_linux() or not is_root():
+        return False
+    with _CLOCK_LOCK:
+        if CLOCK.get("checked"):
+            return False
+        ts = network_time()
+        if ts is None:
+            return False
+        CLOCK["checked"] = True
+        off = ts - time.time()
+        if off < -86400:
+            CLOCK["ahead_days"] = round(-off / 86400)
+            bb("clock_ahead", days=CLOCK["ahead_days"])
+            return False
+        if off <= 86400:
+            return False
+        was = now_iso()
+        try:
+            time.clock_settime(time.CLOCK_REALTIME, ts)
+        except Exception as e:
+            CLOCK.pop("checked", None)
+            bb("clock_fix", ok=False, error=str(e)[:200])
+            return False
+        CLOCK.update(fixed=True, was=was, offset=off)
+        bb("clock_fix", ok=True, was=was, days=round(off / 86400), rtc=_write_rtc(ts))
+        return True
+
+
+def correct_report_time(report: Dict[str, Any]) -> None:
+    """A report built before the clock was fixed still carries the old date; its id stays (it is in the QR)."""
+    if not CLOCK.get("fixed") or report.get("clock"):
+        return
+    try:
+        made = datetime.strptime(str(report.get("created_at")), "%Y-%m-%dT%H:%M:%S")
+        report["clock"] = {"was_wrong": True, "was": CLOCK["was"]}
+        if (datetime.now() - made).total_seconds() > 86400:
+            report["created_at"] = datetime.fromtimestamp(made.timestamp() + CLOCK["offset"]).strftime("%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        pass
+
+
+# --- reports that never reached the store ---------------------------------
+
+def _sent_file(report_dir: Path) -> Path:
+    return Path(report_dir) / "uploaded.txt"
+
+
+def sent_ids(report_dir: Path) -> set:
+    try:
+        return {l.strip() for l in _sent_file(report_dir).read_text(encoding="utf-8").splitlines() if l.strip()}
+    except Exception:
+        return set()
+
+
+def mark_sent(report_dir: Path, report_id: Any) -> None:
+    try:
+        with open(_sent_file(report_dir), "a", encoding="utf-8") as fh:
+            fh.write(f"{report_id}\n")
+    except Exception:
+        pass
+
+
+def resend_pending(report_dir: Path, cfg: Dict[str, Any], skip: str = "") -> int:
+    """Send saved reports that are not in uploaded.txt.  Stops at the first failure."""
+    if not cfg.get("upload_enabled"):
+        return 0
+    done, sent = sent_ids(report_dir), 0
+    for f in sorted(Path(report_dir).glob("AETH-*.json")):
+        try:
+            rep = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rid = str(rep.get("id") or "")
+        serial = str((rep.get("device") or {}).get("serial") or "")
+        if rep.get("schema") != "aether.intake.v1" or not rid or rid in done or rid == skip or serial.startswith("DEMO"):
+            continue
+        res = _upload_report(dict(rep, resent=True), cfg)
+        if not res or not res.get("ok"):
+            bb("resend", ok=False, report_id=rid, error=str((res or {}).get("error"))[:200])
+            break
+        mark_sent(report_dir, rid)
+        sent += 1
+    if sent:
+        bb("resend", ok=True, count=sent)
+    return sent
+
+
 def upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
+    if cfg.get("upload_enabled"):
+        fix_clock()
+        correct_report_time(report)
     res = _upload_report(report, cfg, timeout)
     if res is not None and res.get("error") and str(cfg.get("wifi_ssid") or "").strip():
         # some cards (Realtek 8821CE) drop the link minutes after boot — reconnect once and retry
         bb("upload_retry", error=str(res.get("error"))[:200])
         wifi_connect_once(cfg)
+        fix_clock()
+        correct_report_time(report)
         res = _upload_report(report, cfg, timeout)
     if res is not None:
         bb("upload", ok=bool(res.get("ok", True)) and not res.get("error"), error=res.get("error"),
@@ -2288,6 +2431,7 @@ class AetherApp(tk.Tk):
            upload=bool(cfg.get("upload_enabled")), token_set=bool(str(cfg.get("api_token") or "").strip()),
            cmdline=Path("/proc/cmdline").read_text().strip() if Path("/proc/cmdline").exists() else "")
         wifi_autoconnect(cfg)
+        self.start_clock_and_resend()
         self.start_update_check()
         self.report_callback_exception = lambda et, ev, tb: bb(
             "tk_exception", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
@@ -2452,6 +2596,32 @@ class AetherApp(tk.Tk):
         except Exception:
             pass
 
+    def start_clock_and_resend(self) -> None:
+        """Once online: correct the clock, then send reports an earlier laptop could not send."""
+        if not is_linux():
+            return
+
+        def worker() -> None:
+            for _ in range(160):  # ~40 minutes, every 15 s
+                time.sleep(15)
+                try:
+                    if fix_clock():
+                        self.msg_q.put(("log", ("The laptop clock was wrong and was corrected. "
+                                                "ساعة اللاب كانت غلط واتظبطت.", "warn")))
+                    if not CLOCK.get("checked"):
+                        continue
+                    if CLOCK.get("ahead_days"):
+                        self.msg_q.put(("log", ("The laptop date is in the future — set it in the BIOS. "
+                                                "تاريخ اللاب سابق — اظبطه من الـ BIOS.", "bad")))
+                    n = resend_pending(self.report_dir, self.cfg, skip=str((self.report or {}).get("id") or ""))
+                    if n:
+                        self.msg_q.put(("log", (f"Sent {n} saved report(s) from before. اتبعت {n} تقرير قديم.", "ok")))
+                    return
+                except Exception as exc:
+                    bb("resend", ok=False, error=str(exc)[-200:])
+                    return
+        threading.Thread(target=worker, daemon=True).start()
+
     def start_update_check(self) -> None:
         """Download a newer app in the background; it starts at the next boot."""
         if not self.cfg.get("auto_update", True) or not is_linux():
@@ -2467,6 +2637,7 @@ class AetherApp(tk.Tk):
             last = ""
             for _ in range(40):  # ~40 minutes: Wi-Fi can take a while after boot
                 time.sleep(60)
+                fix_clock()
                 try:
                     res = up.check_and_download(self.report_dir, APP_VERSION, iso_v,
                                                 log=lambda ev, **kw: bb(ev, **kw))
@@ -2827,13 +2998,14 @@ class AetherApp(tk.Tk):
             self._log(f"Could not save notes: {traceback.format_exc(limit=3)}", "bad")
 
     def _upload_async(self) -> None:
-        if not self.report or not self.cfg.get("upload_enabled") or not self.cfg.get("api_url"):
+        if not self.report or not self.cfg.get("upload_enabled"):
             return
         report = self.report
 
         def worker() -> None:
             res = upload_report(report, self.cfg)
             if res and res.get("ok"):
+                mark_sent(self.report_dir, report.get("id"))
                 url = res.get("url") or res.get("report_url")
                 self.msg_q.put(("log", (f"Uploaded to store system{(' · ' + str(url)) if url else ''}", "ok")))
                 # Keep the compact ?d= QR.  The full report URL is logged and
@@ -2841,7 +3013,7 @@ class AetherApp(tk.Tk):
                 # and must stay small enough to scan on a phone.
             else:
                 err = (res or {}).get("error", "unknown error")
-                self.msg_q.put(("log", (f"Upload failed (offline queue kept): {err}", "warn")))
+                self.msg_q.put(("log", (f"Upload failed — saved on the USB, it will be sent next time: {err}", "warn")))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2850,6 +3022,7 @@ class AetherApp(tk.Tk):
             return
         res = upload_report(self.report, self.cfg)
         if res and res.get("ok"):
+            mark_sent(self.report_dir, self.report.get("id"))
             self._log("Upload OK.", "ok")
         else:
             self._log(f"Upload failed: {(res or {}).get('error', 'check config')}", "bad")
