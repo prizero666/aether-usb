@@ -72,6 +72,16 @@ def ram_mounts() -> None:
     assert hw.ram_pieces([so, dict(so, size_gb=16.0)]) == "8+16 GB"
 
 
+def touch_detection() -> None:
+    import aether_hw as hw
+    dev = 'I: Bus=0018\nN: Name="%s"\nB: PROP=%s\nB: EV=1b\nB: ABS=%s\n'
+    screen = dev % ("MELF0410:00 1FD2:8002", "2", "260800000000003")
+    pad = dev % ("DELL09A0:00 0488:121F Touchpad", "5", "2e0800000000003")
+    pen = dev % ("ELAN2513:00 04F3:2D9E Stylus", "2", "1000d000003")
+    assert hw.touch_panels("\n".join([pad, screen, pen])) == ["MELF0410:00 1FD2:8002"]
+    assert hw.touch_panels("\n".join([pad, pen])) == []
+
+
 def qr_roundtrip() -> None:
     text = json.dumps({"v": 1, "sn": "SN123456", "cpu": "i7-1165G7", "ram": "16GB"})
     matrix, version = qr.make_qr(text, ecc="M")
@@ -111,6 +121,7 @@ def main() -> int:
     ok &= check("autounattend XML", xml_files)
     ok &= check("demo report + QR", demo_report)
     ok &= check("RAM mount", ram_mounts)
+    ok &= check("touch detection", touch_detection)
     ok &= check("QR round-trip", qr_roundtrip)
     ok &= check("PHP syntax", php_lint)
     return 0 if ok else 1

@@ -1092,6 +1092,24 @@ def chassis_type() -> str:
 # Ports / radios / input
 # ---------------------------------------------------------------------------
 
+def touch_panels(txt: str) -> List[str]:
+    """Touchscreens by what the kernel says they can do, whatever their name is
+    (e.g. "MELF0410:00 1FD2:8002"): a direct-input device with multitouch."""
+    found = []
+    for block in re.split(r"\n\s*\n", txt):
+        name = re.search(r'^N:\s*Name="([^"]+)"', block, re.M)
+        prop = re.search(r"^B:\s*PROP=([0-9a-f]+)\s*$", block, re.M | re.I)
+        absb = re.search(r"^B:\s*ABS=([0-9a-f ]+)$", block, re.M | re.I)
+        if not (name and prop and absb):
+            continue
+        axes = 0
+        for word in absb.group(1).split():  # 64-bit words, highest first
+            axes = (axes << 64) | int(word, 16)
+        if int(prop.group(1), 16) & 0b10 and axes >> 0x35 & 1:  # INPUT_PROP_DIRECT, ABS_MT_POSITION_X
+            found.append(name.group(1))
+    return found
+
+
 def input_devices() -> Dict[str, Any]:
     txt = read_text("/proc/bus/input/devices", "")
     names = re.findall(r'^N:\s*Name="([^"]+)"', txt, re.M)
@@ -1099,7 +1117,7 @@ def input_devices() -> Dict[str, Any]:
     touchpad = any(k in lower for k in ("touchpad", "synaptics", "elan", "alps", "precision"))
     keyboard_bl = bool(list(Path("/sys/class/leds").glob("*kbd_backlight*")))
     touch = [n for n in names if re.search(r"touch ?screen|wacom|goodix|atmel|maxtouch|elan(?:2|9)|raydium|g2touch|melfas|eGalax|ELAN Touchscreen", n, re.I)
-             and not re.search(r"touchpad|mouse|pen$", n, re.I)]
+             and not re.search(r"touchpad|mouse|pen$", n, re.I)] or touch_panels(txt)
     return {
         "names": names,
         "touchpad": "Detected" if touchpad else "Not detected",
