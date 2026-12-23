@@ -90,6 +90,58 @@ def vega_names() -> None:
     assert hw.vega_name("Intel(R) Core(TM) i7-10850H CPU @ 2.70GHz") == ""
 
 
+def usb_boot_entry() -> None:
+    """The restart button may only pick a USB entry, never the laptop's own disk."""
+    import struct
+    import tempfile
+    import aether_boot as ab
+
+    def node(kind: int, sub: int, data: bytes = b"") -> bytes:
+        return struct.pack("<BBH", kind, sub, 4 + len(data)) + data
+
+    def entry(text: str, *nodes: bytes) -> bytes:
+        path = b"".join(nodes) + node(0x7F, 0xFF)
+        return struct.pack("<IH", 1, len(path)) + text.encode("utf-16-le") + b"\0\0" + path
+
+    usb = entry("UEFI SanDisk", node(2, 1, b"\0" * 8), node(3, 5, b"\0\0"))
+    nvme = entry("Windows Boot Manager", node(3, 23, b"\0" * 12), node(4, 1, b"\0" * 38))
+    # the text says USB but the path is an internal disk
+    trap = entry("USB Recovery", node(3, 18, b"\0" * 6))
+    keep = ab.EFIVARS
+    try:
+        for current, entries, want in [
+            (5, {0: nvme, 5: usb}, 5),       # normal: started from the USB
+            (9, {0: nvme, 5: usb}, 5),       # firmware dropped the temporary entry: the only USB one
+            (0, {0: nvme}, None),            # nothing to restart into -> no button
+            (0, {0: trap}, None),
+            (9, {4: usb, 5: usb}, None),     # two USB entries: don't guess
+        ]:
+            d = Path(tempfile.mkdtemp())
+            ab.EFIVARS = d
+            put = lambda n, raw: (d / f"{n}-{ab.GUID}").write_bytes(b"\7\0\0\0" + raw)
+            put("BootCurrent", struct.pack("<H", current))
+            put("BootOrder", b"".join(struct.pack("<H", n) for n in entries))
+            for n, raw in entries.items():
+                put(f"Boot{n:04X}", raw)
+            got = ab.usb_entry()
+            assert (got[0] if got else None) == want, f"{current}: {got} != {want}"
+            if want is not None:
+                assert ab.set_boot_next(want)
+                assert (d / f"BootNext-{ab.GUID}").read_bytes() == struct.pack("<IH", 7, want)
+    finally:
+        ab.EFIVARS = keep
+
+
+def exterior_in_report() -> None:
+    cfg = app.load_config()
+    rep = app.make_report(app.demo_specs(), {"LCD": "Passed"}, cfg, exterior="C")
+    rep["test_notes"] = {"Exterior": "x" * 300}
+    assert rep["exterior_grade"] == "C"
+    out = ROOT / "demo_reports"
+    _f, payload, version = app.make_qr_png(rep, cfg, out / "ext_qr.png")
+    assert version <= int(cfg.get("max_qr_version", 24)), version
+
+
 def qr_roundtrip() -> None:
     text = json.dumps({"v": 1, "sn": "SN123456", "cpu": "i7-1165G7", "ram": "16GB"})
     matrix, version = qr.make_qr(text, ecc="M")
@@ -131,6 +183,8 @@ def main() -> int:
     ok &= check("RAM mount", ram_mounts)
     ok &= check("touch detection", touch_detection)
     ok &= check("Vega names", vega_names)
+    ok &= check("restart into the USB", usb_boot_entry)
+    ok &= check("outside condition", exterior_in_report)
     ok &= check("QR round-trip", qr_roundtrip)
     ok &= check("PHP syntax", php_lint)
     return 0 if ok else 1
