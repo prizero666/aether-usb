@@ -2635,8 +2635,13 @@ class AetherApp(tk.Tk):
 
         def worker() -> None:
             last = ""
-            for _ in range(40):  # ~40 minutes: Wi-Fi can take a while after boot
-                time.sleep(60)
+            try:
+                if up.refresh_windows_tool(Path(__file__).resolve().parent, self.report_dir):
+                    bb("windows_tool", refreshed=True)
+            except Exception as exc:
+                bb("windows_tool", error=str(exc)[-200:])
+            for i in range(80):  # ~40 minutes: Wi-Fi can take a while after boot
+                time.sleep(15 if i == 0 else 30)
                 fix_clock()
                 try:
                     res = up.check_and_download(self.report_dir, APP_VERSION, iso_v,
