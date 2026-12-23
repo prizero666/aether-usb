@@ -82,6 +82,14 @@ def touch_detection() -> None:
     assert hw.touch_panels("\n".join([pad, pen])) == []
 
 
+def vega_names() -> None:
+    import aether_hw as hw
+    assert hw.vega_name("AMD Ryzen 7 PRO 4750U with Radeon Graphics") == "AMD Radeon Vega 7"
+    assert hw.vega_name("AMD Ryzen 3 5400U with Radeon Graphics") == "AMD Radeon Vega 6"
+    assert hw.vega_name("AMD Ryzen 5 7520U with Radeon Graphics") == ""
+    assert hw.vega_name("Intel(R) Core(TM) i7-10850H CPU @ 2.70GHz") == ""
+
+
 def qr_roundtrip() -> None:
     text = json.dumps({"v": 1, "sn": "SN123456", "cpu": "i7-1165G7", "ram": "16GB"})
     matrix, version = qr.make_qr(text, ecc="M")
@@ -122,6 +130,7 @@ def main() -> int:
     ok &= check("demo report + QR", demo_report)
     ok &= check("RAM mount", ram_mounts)
     ok &= check("touch detection", touch_detection)
+    ok &= check("Vega names", vega_names)
     ok &= check("QR round-trip", qr_roundtrip)
     ok &= check("PHP syntax", php_lint)
     return 0 if ok else 1

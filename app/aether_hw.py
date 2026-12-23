@@ -647,6 +647,25 @@ AMD_IGPU_RX = re.compile(r"\b(Raven|Picasso|Renoir|Lucienne|Cezanne|Barcelo|Remb
                          re.I)
 
 
+# Ryzen model -> Vega graphics cores. The PCI name is only "Renoir"/"Cezanne"/"Radeon Graphics".
+# Unknown models keep the generic name. Keep in step with RYZEN_VEGA in src/lib/aether.ts (system repository).
+RYZEN_VEGA = {
+    "2200U": 3, "2300U": 6, "2500U": 8, "2700U": 10,
+    "3200U": 3, "3250U": 3, "3300U": 6, "3500U": 8, "3550H": 8, "3700U": 10, "3750H": 10,
+    "4300U": 5, "4450U": 5, "4500U": 6, "4600U": 6, "4650U": 6, "4600H": 6,
+    "4700U": 7, "4750U": 7, "4800H": 7, "4800U": 8,
+    "5300U": 6, "5500U": 7, "5700U": 8,
+    "5400U": 6, "5450U": 6, "5425U": 6, "5475U": 6, "5600U": 7, "5650U": 7, "5625U": 7, "5675U": 7, "5600H": 7,
+    "5800U": 8, "5850U": 8, "5825U": 8, "5875U": 8, "5800H": 8, "5900HX": 8,
+}
+
+
+def vega_name(cpu: str) -> str:
+    m = re.search(r"Ryzen\s+[3579]\s+(?:PRO\s+)?(\d{4}[A-Z]{1,2})\b", cpu, re.I)
+    cores = RYZEN_VEGA.get(m.group(1).upper()) if m else None
+    return f"AMD Radeon Vega {cores}" if cores else ""
+
+
 # Chip code -> laptop card (field 16/12: "NVIDIA Corporation TU117M" = GTX 1650).
 # A code shared by several cards gets "A or B" so the technician confirms it.
 NVIDIA_CODENAMES = {
@@ -749,6 +768,8 @@ def gpu_info() -> Dict[str, Any]:
     Field ask 12/12: show both cards when a laptop has two, with how many GB each has."""
     lines: List[str] = []
     cards: List[Dict[str, Any]] = []
+    mm = re.search(r"^model name\s*:\s*(.+)$", read_text("/proc/cpuinfo"), re.M)
+    cpu_model = mm.group(1) if mm else ""
     if has_tool("lspci"):
         out = run(["lspci", "-nn"], timeout=8)
         for line in out.splitlines():
@@ -770,6 +791,11 @@ def gpu_info() -> Dict[str, Any]:
             dev = Path("/sys/bus/pci/devices") / (addr if addr.count(":") == 2 else f"0000:{addr}")
             if integrated:
                 card["memory"], card["memory_source"] = "shared", "system RAM"
+                if vendor == "AMD":
+                    card["name"] = vega_name(cpu_model) or clean
+                    uma = read_int(dev / "mem_info_vram_total")     # RAM the BIOS sets aside for it
+                    if uma:
+                        card["reserved"] = _fmt_bytes_gb(uma)
             else:
                 vt = read_int(dev / "mem_info_vram_total")          # amdgpu exposes the real size
                 if vt:
@@ -796,7 +822,8 @@ def gpu_info() -> Dict[str, Any]:
         if not c["vendor"]:
             parts.append(c["name"])                      # unknown vendor (VM / odd adapter): no guess
         elif c["kind"] == "integrated":
-            parts.append(f'{c["name"]} (integrated, shared memory)')
+            held = f'{c["reserved"]} reserved, ' if c.get("reserved") else ""
+            parts.append(f'{c["name"]} (integrated, {held}shared memory)')
         else:
             mem = (" " + c["memory"] + ("?" if c["confirm"] else "")) if c["memory"] else ""
             parts.append(f'{c["name"]}{mem} (dedicated)')
