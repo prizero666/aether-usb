@@ -60,10 +60,12 @@ from tkinter import ttk, font
 try:
     import aether_hw as hw
     import aether_boot as aboot
+    import aether_progress as aprog
 except Exception:  # allows running from a different cwd
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import aether_hw as hw  # type: ignore
     import aether_boot as aboot  # type: ignore
+    import aether_progress as aprog  # type: ignore
 
 try:
     import aether_qr as aqr
@@ -1027,8 +1029,10 @@ class TestWindow(tk.Toplevel):
         if extra is not None:
             extra.pack(side="left")
         if self.parent.can_redo():
-            ttk.Button(f, text="↻ Redo an earlier test", style="Skip.TButton",
+            ttk.Button(f, text="↻ Redo earlier", style="Skip.TButton",
                        command=lambda: self.finish("Redo")).pack(side="left", padx=8)
+        ttk.Button(f, text="⏻ Stop", style="Skip.TButton",
+                   command=lambda: self.parent.stop_here(self)).pack(side="left", padx=4)
         return f
 
     def finish(self, result: str) -> None:
@@ -2645,6 +2649,7 @@ class AetherApp(tk.Tk):
         self.test_notes: Dict[str, str] = {}
         self.exterior = ""
         self.exterior_note = ""
+        self.resumed: Dict[str, str] = {}  # test -> when it was done (before the restart)
         self.revision = 0
         self.report: Optional[Dict[str, Any]] = None
         self.report_files: Dict[str, Path] = {}
@@ -2993,6 +2998,7 @@ class AetherApp(tk.Tk):
         self.results = {}
         self.test_notes = {}
         self.exterior = self.exterior_note = ""
+        self.resumed: Dict[str, str] = {}
         self.revision = 0
         self._report_buttons(False)
         self.report = None
@@ -3046,10 +3052,205 @@ class AetherApp(tk.Tk):
         self.summary_label.configure(text="Hardware scanned. Starting interactive tests...")
         self._log("Hardware scan complete. Starting tests.", "ok")
         self.current_step = -1
+        self.after(50, self._before_tests)  # outside _tick: these windows wait for an answer
+
+    def _before_tests(self) -> None:
+        """BIOS check first, then the offer to continue an unfinished run (field ask 23/12)."""
+        try:
+            self._bios_check()
+            self._offer_resume()
+        except Exception:
+            bb("before_tests_error", error=traceback.format_exc(limit=3))
         self._next_test()
+
+    def _ask(self, title: str, text: str, buttons: List[Tuple[str, str, str]], owner: Any = None) -> str:
+        """A question window; returns the key of the pressed button ('' = closed)."""
+        win = tk.Toplevel(owner or self)
+        win.title(title)
+        win.configure(bg=BG, highlightthickness=2, highlightbackground=BRAND, highlightcolor=BRAND)
+        win.transient(owner or self)
+        win.attributes("-topmost", True)
+        answer = {"key": ""}
+
+        def choose(key: str) -> None:
+            answer["key"] = key
+            win.destroy()
+
+        ttk.Label(win, text=title, style="TestTitle.TLabel").pack(padx=34, pady=(20, 8))
+        ttk.Label(win, text=text, style="Sub.TLabel", justify="left",
+                  wraplength=min(820, self.winfo_screenwidth() - 160)).pack(padx=34)
+        row = ttk.Frame(win)
+        row.pack(padx=24, pady=20)
+        for key, label, style in buttons:
+            ttk.Button(row, text=label, style=style, command=lambda k=key: choose(k)).pack(side="left", padx=6)
+        win.bind("<Escape>", lambda e: choose(""))
+        win.update_idletasks()
+        x = (self.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+        y = (self.winfo_screenheight() - win.winfo_reqheight()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        try:
+            win.wait_visibility()
+            win.lift()
+            win.focus_force()
+            win.grab_set()
+        except Exception:
+            pass
+        self.wait_window(win)
+        return answer["key"]
+
+    def _bios_keys(self) -> Tuple[str, str]:
+        """(BIOS key, boot menu key) for this brand."""
+        brand = str((self.specs.get("device") or {}).get("brand") or "").lower()
+        if "dell" in brand:
+            return "F2", "F12"
+        if "hp" in brand or "hewlett" in brand:
+            return "F10", "F9"
+        if "lenovo" in brand:
+            return "F1", "F12"
+        return "F2 or Del", "F12"
+
+    def _restart(self, bios: bool) -> bool:
+        """Restart now, into the BIOS setup when the laptop allows it."""
+        try:
+            os.sync()
+        except Exception:
+            pass
+        cmd = str(self.cfg.get("reboot_command") or "systemctl reboot").split()
+        if bios:
+            cmd = ["systemctl", "reboot", "--firmware-setup"]
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            err = "" if done.returncode == 0 else (done.stderr or done.stdout or "refused").strip()
+        except Exception as e:
+            err = str(e)
+        bb("restart", bios=bios, error=err)
+        if err:
+            self._log(f"Restart failed: {err}", "bad")
+        return not err
+
+    def _go_bios(self) -> bool:
+        if self._can_bios() and self._restart(True):
+            return True
+        return self._restart(False)
+
+    def _can_bios(self) -> bool:
+        try:
+            return is_root() and aboot.can_open_bios()
+        except Exception:
+            return False
+
+    def _bios_check(self) -> None:
+        """A disk hidden by the BIOS is said before the first test, not in the report after the last."""
+        st = self.specs.get("storage") or {}
+        if "disks" not in st or st.get("disks"):
+            return
+        why = st.get("hidden_reason")
+        key, menu = self._bios_keys()
+        brand = str((self.specs.get("device") or {}).get("brand") or "").lower()
+        if why == "RAID_RST":
+            where = ("Storage → SATA/NVMe Operation (or SATA Operation)" if "dell" in brand else
+                     "Config → Storage → Controller Mode" if "lenovo" in brand else "the storage / SATA mode")
+            text = (f"The BIOS hides the disk: storage mode is RAID On.\n\n"
+                    f"In the BIOS change {where} to AHCI, then save.\n"
+                    "If Windows is already installed, set it back after the test or it will not start.")
+        elif why == "VMD":
+            text = ("The BIOS hides the disk: Intel VMD is on.\n\n"
+                    "In the BIOS turn the VMD controller off, then save.\n"
+                    "If Windows is already installed, set it back after the test or it will not start.")
+        elif why == "NVME_NO_DISK":
+            text = "The laptop has an NVMe slot in use, but the disk does not answer.\nIt may be loose or dead."
+        else:
+            text = "No disk was found. If this laptop came without a disk, continue.\nIf it has one, it may be loose, dead or turned off in the BIOS."
+        opens = self._can_bios()
+        text += (f"\n\nSecure Boot: {(self.specs.get('security') or {}).get('secure_boot') or 'unknown'} (does not affect the test)."
+                 + (f"\n\nAfter saving, press {menu} and choose the USB to come back." if opens else
+                    f"\n\nPress {key} while it restarts to open the BIOS. After saving, press {menu} and choose the USB."))
+        bb("bios_check", reason=why, can_open=opens)
+        while True:
+            ans = self._ask("NO DISK FOUND", text, [
+                ("go", "Restart → open BIOS" if opens else "Restart now", "Action.TButton"),
+                ("on", "Continue without the disk", "Skip.TButton")])
+            bb("bios_answer", answer=ans)
+            if ans != "go":
+                return
+            if self._go_bios():
+                self.summary_label.configure(text="Restarting...")
+                self.wait_variable(tk.StringVar(self))  # the laptop is going down: start no test
+
+    def _offer_resume(self) -> None:
+        old = aprog.load(self.report_dir, self.specs)
+        if not old:
+            return
+        results = old["results"]
+        need = [label for k, label, _ in STEP_ORDER if k not in results and not (k == "Exterior" and old.get("exterior"))]
+        names = [label for k, label, _ in STEP_ORDER if k in results]
+        if old.get("exterior"):
+            names.append(f"Outside condition {old['exterior']}")
+        bad = [label for k, label, _ in STEP_ORDER if results.get(k) == "Failed"]
+        text = (f"This laptop was tested before ({old.get('saved_at')}).\n\n"
+                f"Already done ({len(names)}): {', '.join(names)}\n"
+                + (f"Failed: {', '.join(bad)}\n" if bad else "") +
+                f"\nLeft: {', '.join(need) if need else 'nothing, the report is made straight away'}")
+        ans = ""
+        while not ans:
+            ans = self._ask("CONTINUE WHERE YOU STOPPED?", text, [
+                ("continue", "Continue", "Action.TButton"), ("new", "Start from the beginning", "Skip.TButton")])
+        bb("resume", answer=ans, done=",".join(results), saved_at=old.get("saved_at"))
+        if ans == "new":
+            aprog.clear(self.report_dir, self.specs)
+            return
+        self.results.update(results)
+        self.test_notes.update({k: str(v) for k, v in old["notes"].items()})
+        self.exterior = str(old.get("exterior") or "")
+        self.exterior_note = str(old.get("exterior_note") or "")
+        when = str(old.get("saved_at") or "")
+        self.resumed = {k: when for k in results}
+        if self.exterior:
+            self.resumed["Exterior"] = when
+        for k in self.resumed:
+            res = results.get(k, "Done")
+            self._set_step(k, res, f"{'condition ' + self.exterior if k == 'Exterior' else res.lower()} (before)")
+        self._set_progress()
+        self._log(f"Continuing: {len(self.resumed)} results kept from {when}", "ok")
+
+    def _save_progress(self) -> None:
+        try:
+            aprog.save(self.report_dir, self.specs, self.results, self.test_notes, self.exterior, self.exterior_note)
+        except Exception:
+            bb("progress_error", error=traceback.format_exc(limit=2))
+
+    def stop_here(self, owner: Any) -> None:
+        """Leave in the middle of the tests; the finished ones wait on the USB."""
+        self._save_progress()
+        kept = aprog.load(self.report_dir, self.specs) is not None
+        key, menu = self._bios_keys()
+        text = ("The finished tests are saved on the USB. Start this laptop from the USB again and choose Continue."
+                if kept else "Nothing is saved yet for this laptop, so it will start from the beginning.")
+        opens = self._can_bios()
+        text += (f"\nTo come back: press {menu} while it starts and choose the USB."
+                 + ("" if opens else f"\nTo open the BIOS: press {key} while it starts."))
+        ans = self._ask("STOP HERE?", text, [("", "Cancel", "Skip.TButton"),
+                                            ("bios", "Restart → open BIOS" if opens else "Restart", "Action.TButton"),
+                                            ("off", "⏻ Shut down", "Fail.TButton")], owner=owner)
+        bb("stop_here", answer=ans, kept=kept)
+        if ans == "bios":
+            self._go_bios()
+        elif ans == "off":
+            try:
+                os.sync()
+                subprocess.Popen(["systemctl", "poweroff"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                self._log(f"Shut down failed: {e}", "bad")
+        else:
+            try:
+                owner._grab()
+            except Exception:
+                pass
 
     def _next_test(self) -> None:
         self.current_step += 1
+        while self.current_step < len(STEP_ORDER) and STEP_ORDER[self.current_step][0] in self.resumed:
+            self.current_step += 1
         if self.current_step >= len(STEP_ORDER):
             self._finish()
             return
@@ -3191,6 +3392,8 @@ class AetherApp(tk.Tk):
 
         self.wait_window(window)
         result = window.result or "Skipped"
+        if result != "Redo":
+            self.resumed.pop(key, None)
         if result == "Redo":
             if old_note:
                 self.test_notes[key] = old_note
@@ -3204,6 +3407,7 @@ class AetherApp(tk.Tk):
             self._set_step(key, "Done", f"condition {self.exterior}")
             self._set_progress()
             self._log(f"{label}: {self.exterior} {self.exterior_note}".rstrip(), "ok")
+            self._save_progress()
             return True
         self.results[key] = result
         bb("test_result", test=key, result=result, seconds=seconds)
@@ -3213,6 +3417,7 @@ class AetherApp(tk.Tk):
         tag = "ok" if result == "Passed" else ("bad" if result == "Failed" else "warn")
         note = self.test_notes.get(key)
         self._log(f"{label}: {result}" + (f" — {note}" if note else ""), tag)
+        self._save_progress()
         return True
 
     def _finish(self) -> None:
@@ -3229,6 +3434,12 @@ class AetherApp(tk.Tk):
                 mark_sent(self.report_dir, old)  # replaced: don't send the old one later
             if self.test_notes:
                 self.report["test_notes"] = dict(self.test_notes)
+            if self.resumed:
+                self.report["resumed"] = dict(self.resumed)
+            if any(v in ("Skipped", "Error") for v in self.results.values()):
+                self._save_progress()  # something is still missing: offer to continue next time
+            else:
+                aprog.clear(self.report_dir, self.specs)
             bb("report_built", score=self.report.get("score"), grade=self.report.get("grade"), verdict=self.report.get("verdict"))
             self.report["blackbox"] = list(BLACKBOX["tail"])[-80:]
             snapshot = None
@@ -3515,7 +3726,7 @@ class AetherApp(tk.Tk):
         title = "SHUT DOWN THE LAPTOP?" if action == "poweroff" else "RESTART THE LAPTOP?"
         ttk.Label(win, text=title, style="TestTitle.TLabel").pack(pady=(18, 6))
         unfinished = self.running and not self.report
-        ttk.Label(win, text=("The intake is NOT finished — its results will be lost.\n" if unfinished else
+        ttk.Label(win, text=("The intake is NOT finished. Finished tests are saved: choose Continue next time.\n" if unfinished else
                              "The report is saved on the USB.\n") +
                   ("You can unplug the USB after the screen turns off." if action == "poweroff"
                    else "The laptop starts its own system. For the USB menu press F12 (Dell / Lenovo) or F9 (HP)."),
