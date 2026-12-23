@@ -14,7 +14,8 @@ and unpacks it on the USB data partition:
 
 The launcher (aether_launch.py) starts the newest good copy at the next boot
 and falls back to the ISO copy if the update fails to start.  Drivers and
-system packages still need a new ISO (Update-Aether.cmd on Windows).
+system packages still need a new ISO: raise app/MIN_ISO, and Update-Aether.cmd on
+Windows then fetches the ISO instead of the small bundle.
 """
 from __future__ import annotations
 
@@ -143,6 +144,21 @@ def check_and_download(data_dir: Path, running_version: str, iso_version: str = 
     _prune(root, keep={latest, running_version})
     log("app_update_ready", version=latest, sha256=got[:16])
     return {"status": "ready", "latest": latest}
+
+
+def refresh_windows_tool(app_dir: Path, data_dir: Path) -> bool:
+    """Replace the USB's update_aether.ps1 with the copy in this update (old ones fetch the whole ISO)."""
+    src = Path(app_dir) / "update_aether.ps1"
+    dst = updates_root(data_dir).parent / "update_aether.ps1"
+    if not src.is_file() or not dst.is_file():
+        return False
+    new = src.read_bytes()
+    if new == dst.read_bytes():
+        return False
+    tmp = dst.with_name(dst.name + ".new")
+    tmp.write_bytes(new)
+    os.replace(tmp, dst)
+    return True
 
 
 def _current(root: Path) -> str:

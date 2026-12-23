@@ -1,10 +1,13 @@
 # Update-Aether: bring the Aether USB up to the latest release from any Windows PC with internet.
+# Normally not needed: Aether updates itself when a laptop booted from the USB is online.
 # Run it from the USB (double-click Update-Aether.cmd). It:
 #   1. reads the latest release (app-version.json) from GitHub,
-#   2. downloads Aether-Diagnostics.iso next to the old one,
-#   3. checks its SHA-256, then swaps it in (the old ISO stays until the new one is verified),
-#   4. refreshes this updater and keeps aether_config.json and the reports untouched.
-param([switch]$Force)
+#   2. downloads only the small app bundle (under 1 MB) into aether-app, like Aether itself does,
+#   3. downloads the full ISO only when the release needs a newer one (min_iso), when the USB has
+#      no usable ISO, or with -Full (Update-Aether.cmd -Full),
+#   4. checks SHA-256 before using anything, and keeps aether_config.json and the reports untouched.
+param([switch]$Full, [switch]$Force)
+if ($Force) { $Full = $true }
 
 $ErrorActionPreference = "Stop"
 $Repo = "prizero666/aether-usb"
@@ -51,13 +54,72 @@ try {
     $m = Invoke-RestMethod -Uri "$Latest/app-version.json" -UseBasicParsing -TimeoutSec 30
 } catch { Fail "no internet or GitHub not reachable ($($_.Exception.Message))" }
 
-$have = if (Test-Path $Stamp) { (Get-Content $Stamp -Raw).Trim() } else { "unknown" }
+# "v0.1.32" -> 32, anything else -> 0
+function Num($v) { if ("$v".Trim() -match '^v?0\.1\.(\d+)$') { return [int]$Matches[1] } return 0 }
+
+function Refresh-Self {
+    # For next time, best effort. Not the .cmd: cmd.exe is still reading it.
+    $f = "update_aether.ps1"
+    try { Download "$Latest/$f" (Join-Path $Root "$f.new"); Move-Item (Join-Path $Root "$f.new") (Join-Path $Root $f) -Force }
+    catch { Remove-Item (Join-Path $Root "$f.new") -Force -ErrorAction SilentlyContinue }
+}
+
+$isoV = if (Test-Path $Stamp) { (Get-Content $Stamp -Raw).Trim() } else { "unknown" }
+$appDir = Join-Path $Root "aether-app"
+$curFile = Join-Path $appDir "current"
+$badFile = Join-Path $appDir "bad.txt"
+$bad = @(if (Test-Path $badFile) { Get-Content $badFile | ForEach-Object { "$_".Trim() } })
+$appV = if (Test-Path $curFile) { "$(Get-Content $curFile -Raw)".Trim() } else { "" }
+if ($appV -and ($bad -contains $appV -or -not (Test-Path (Join-Path (Join-Path $appDir $appV) "VERSION")))) { $appV = "" }
+$have = if ((Num $appV) -gt (Num $isoV)) { $appV } else { $isoV }
 Say "  On the USB : $have"
 Say "  Latest     : $($m.version)"
 
-if (-not $Force -and $have -eq $m.version -and (Test-Path $Iso)) {
+if (-not $Full -and (Num $have) -ge (Num $m.version) -and (Test-Path $Iso)) {
     Say ""
     Say "  Already up to date." Green
+    exit 0
+}
+
+# The stamp and the aether-app folder only exist on USBs whose ISO can start online updates.
+$small = (-not $Full) -and (Test-Path $Iso) -and
+    (((Num $isoV) -gt 0 -and (Num $isoV) -ge (Num $m.min_iso)) -or ($isoV -eq "unknown" -and (Test-Path $appDir)))
+if ($small) {
+    if ($bad -contains $m.version) { Fail "Aether $($m.version) did not start on a laptop before, so it was skipped." }
+    if ("$($m.version)" -notmatch '^v0\.1\.\d+$' -or "$($m.file)" -notmatch '^[A-Za-z0-9_.-]+$') { Fail "bad release information." }
+    Say ""
+    Say "  Downloading the small update $($m.version)..." Cyan
+    $tgz = Join-Path $Root "aether-app.download"
+    $stage = Join-Path $appDir ".$($m.version).tmp"
+    $final = Join-Path $appDir $m.version
+    try {
+        $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+        if (-not (Test-Path $tar)) { throw "this Windows is too old. Boot any laptop from the USB with Wi-Fi instead: Aether updates itself" }
+        Remove-Item $tgz -Force -ErrorAction SilentlyContinue
+        Download "https://github.com/$Repo/releases/download/$($m.version)/$($m.file)" $tgz
+        if ((Get-Sha256 $tgz) -ne ([string]$m.sha256).ToLower()) { throw "the downloaded file is damaged. Run Update-Aether again" }
+        Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        & $tar -xzf $tgz -C $stage
+        if ($LASTEXITCODE -ne 0) { throw "could not unpack the update (tar $LASTEXITCODE)" }
+        foreach ($f in @("aether_diag.py", "aether_hw.py", "aether_qr.py", "VERSION")) {
+            if (-not (Test-Path (Join-Path $stage $f))) { throw "the update is missing $f" }
+        }
+        if ((Get-Content (Join-Path $stage "VERSION") -Raw).Trim() -ne $m.version) { throw "the update has the wrong version inside" }
+        Remove-Item $final -Recurse -Force -ErrorAction SilentlyContinue
+        Move-Item $stage $final
+        Set-Content -Path $curFile -Value $m.version -Encoding ASCII
+    } catch {
+        $err = $_.Exception.Message
+        Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item $tgz -Force -ErrorAction SilentlyContinue
+        Fail $err
+    }
+    Remove-Item $tgz -Force -ErrorAction SilentlyContinue
+    Refresh-Self
+    Say ""
+    Say "  DONE: Aether $($m.version) starts the next time a laptop boots from this USB." Green
+    Say "  Eject the USB safely before unplugging it." Yellow
     exit 0
 }
 
@@ -97,16 +159,11 @@ try {
 Set-Content -Path $Stamp -Value $m.version -Encoding ASCII
 
 # A newer ISO already contains the newest app: drop any older online update.
-$appDir = Join-Path $Root "aether-app"
-if (Test-Path (Join-Path $appDir "current")) {
-    Set-Content -Path (Join-Path $appDir "current") -Value "" -Encoding ASCII
+if (Test-Path $curFile) {
+    Set-Content -Path $curFile -Value "" -Encoding ASCII
 }
 
-# Refresh this updater for next time (best effort).
-foreach ($f in @("update_aether.ps1")) {  # not the .cmd: cmd.exe is still reading it
-    try { Download "$Latest/$f" (Join-Path $Root "$f.new"); Move-Item (Join-Path $Root "$f.new") (Join-Path $Root $f) -Force }
-    catch { Remove-Item (Join-Path $Root "$f.new") -Force -ErrorAction SilentlyContinue }
-}
+Refresh-Self
 
 Say ""
 Say "  DONE: the USB now has Aether $($m.version)." Green

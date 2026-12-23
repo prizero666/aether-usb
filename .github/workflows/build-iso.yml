@@ -65,7 +65,8 @@ jobs:
       - name: Make online app update bundle
         run: |
           tar --owner=0 --group=0 --numeric-owner -czf iso/aether-app.tar.gz -C app \
-            aether_diag.py aether_hw.py aether_qr.py aether_update.py aether_launch.py VERSION
+            aether_diag.py aether_hw.py aether_qr.py aether_update.py aether_launch.py VERSION \
+            -C ../usb update_aether.ps1
           python3 - <<'EOF'
           import hashlib, json, os
           def sha(p):
