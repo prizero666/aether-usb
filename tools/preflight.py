@@ -50,6 +50,28 @@ def demo_report() -> None:
     assert payload["score"] == 100
 
 
+def ram_mounts() -> None:
+    import aether_hw as hw
+    so = {"form_factor": "SODIMM", "type": "DDR4", "size_gb": 8.0}
+    chip = {"form_factor": "Row Of Chips", "type": "LPDDR4", "size_gb": 8.0}
+    for mods, model, want in [
+        ([so, so], "20UJS0VY00 ThinkPad T14s Gen 1", "soldered"),
+        ([so], "20S0 ThinkPad T14 Gen 1", "mixed"),
+        ([so], "Latitude 5411", "removable"),
+        ([so, so], "Precision 7560", "removable"),
+        ([so, so], "HP ZBook 15 G5", "removable"),
+        ([so], "Latitude 9510", "soldered"),
+        ([chip, chip], "Some Unknown Laptop", "soldered"),
+        ([chip, so], "Some Unknown Laptop", "mixed"),
+        ([so], "Some Unknown Laptop", "check"),
+        ([], "Latitude 5411", "check"),
+    ]:
+        got = hw.ram_mount(mods, model)
+        assert got == want, f"{model}: {got} != {want}"
+    assert hw.ram_pieces([so, so]) == "2x8 GB"
+    assert hw.ram_pieces([so, dict(so, size_gb=16.0)]) == "8+16 GB"
+
+
 def qr_roundtrip() -> None:
     text = json.dumps({"v": 1, "sn": "SN123456", "cpu": "i7-1165G7", "ram": "16GB"})
     matrix, version = qr.make_qr(text, ecc="M")
@@ -88,6 +110,7 @@ def main() -> int:
     ok &= check("JSON files", json_files)
     ok &= check("autounattend XML", xml_files)
     ok &= check("demo report + QR", demo_report)
+    ok &= check("RAM mount", ram_mounts)
     ok &= check("QR round-trip", qr_roundtrip)
     ok &= check("PHP syntax", php_lint)
     return 0 if ok else 1

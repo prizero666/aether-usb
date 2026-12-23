@@ -220,6 +220,44 @@ def cpu_info() -> Dict[str, Any]:
     }
 
 
+# Models whose firmware reports soldered memory as ordinary SODIMMs (the T14s does), so the
+# model decides first. Keep in step with src/lib/ramLayout.ts in the system repository.
+RAM_SOLDERED = re.compile(
+    r"thinkpad (t14s|t490s|t495s|x1\b|x13\b|x280|x390|x395)"
+    r"|latitude (7200|7210|7275|7285|7310|7320|7340|9[45]\d0)\b"
+    r"|xps 13\b|elite x2|elitebook (x360 )?(1020|1030|1040)\b|\bsurface\b|macbook", re.I)
+RAM_MIXED = re.compile(
+    r"thinkpad (t480s|t490|t495|t14|t15|p14s|p15s|p43s|p53s)\b", re.I)
+RAM_SOCKETED = re.compile(
+    r"latitude (e?5[45]\d0|5[45]\d1|e?6[45]\d0)\b|precision (m?[46]800|3[45]\d\d|7[5-7]\d0)\b"
+    r"|zbook (15|17)\b|probook 6[45]0\b", re.I)
+
+
+def ram_mount(modules: List[Dict[str, Any]], model: str) -> str:
+    """soldered / mixed / removable, or check when nothing proves it."""
+    if not modules:
+        return "check"
+    if RAM_SOLDERED.search(model):
+        return "soldered"
+    chips = [bool(re.search(r"row of chips", m.get("form_factor", ""), re.I)
+                  or m.get("type", "").upper().startswith("LPDDR")) for m in modules]
+    if all(chips):
+        # A board with chips can still have one free slot next to them.
+        return "mixed" if RAM_MIXED.search(model) else "soldered"
+    if any(chips) or RAM_MIXED.search(model):
+        return "mixed"
+    if RAM_SOCKETED.search(model):
+        return "removable"
+    return "check"
+
+
+def ram_pieces(modules: List[Dict[str, Any]]) -> str:
+    sizes = [f"{m['size_gb']:g}" for m in modules]
+    if len(set(sizes)) == 1:
+        return f"{len(sizes)}x{sizes[0]} GB"
+    return "+".join(sizes) + " GB"
+
+
 def ram_info() -> Dict[str, Any]:
     total_kb = 0
     for line in read_text("/proc/meminfo").splitlines():
@@ -264,6 +302,8 @@ def ram_info() -> Dict[str, Any]:
             m = re.search(r"^\s*Locator:\s*(.+)$", b, re.M)
             if m:
                 locator = m.group(1).strip()
+            m = re.search(r"^\s*Form Factor:\s*(.+)$", b, re.M)
+            form = m.group(1).strip() if m else ""
             mb = 0
             mm = re.match(r"([0-9.]+)\s*(MB|GB|TB)", size_txt, re.I)
             if mm:
@@ -277,12 +317,14 @@ def ram_info() -> Dict[str, Any]:
                 "speed_mts": int(speed) if speed else None,
                 "manufacturer": maker,
                 "part": part,
+                "form_factor": form,
             })
 
     # Prefer dmidecode total when it matches closely; otherwise /proc.
     dmi_total = sum(m["size_gb"] for m in modules)
     total = dmi_total if dmi_total and abs(dmi_total - total_gb) <= max(1.0, total_gb * 0.1) else total_gb
 
+    mount = ram_mount(modules, f"{dmi('product_name')} {dmi('product_version')}")
     types = sorted({m["type"] for m in modules if m["type"] and m["type"] != "Unknown"})
     speeds = sorted({m["speed_mts"] for m in modules if m["speed_mts"]})
     if modules:
@@ -291,7 +333,10 @@ def ram_info() -> Dict[str, Any]:
             desc += " " + "/".join(types)
         if speeds:
             desc += f"-{speeds[-1]}"
-        desc += f" ({len(modules)} module{'s' if len(modules) != 1 else ''})"
+        note = {"soldered": "soldered", "mixed": "part soldered",
+                "removable": f"{len(modules)} of {slots_total} slots",
+                "check": "check if soldered"}[mount]
+        desc += f" ({ram_pieces(modules)}, {note})"
     else:
         desc = f"{total:g} GB"
 
@@ -301,6 +346,7 @@ def ram_info() -> Dict[str, Any]:
         "modules": modules,
         "slots_used": len(modules),
         "slots_total": slots_total or len(modules),
+        "mount": mount,
     }
 
 
