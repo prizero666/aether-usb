@@ -138,6 +138,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "wifi_password": "",
     # Online app update from the GitHub release (aether_update.py).
     "auto_update": True,
+    # Windows network drivers kept on the USB (aether_drivers.py).
+    "driver_pack": True,
 }
 
 
@@ -2433,6 +2435,7 @@ class AetherApp(tk.Tk):
         wifi_autoconnect(cfg)
         self.start_clock_and_resend()
         self.start_update_check()
+        self.start_driver_pack()
         self.report_callback_exception = lambda et, ev, tb: bb(
             "tk_exception", error="".join(traceback.format_exception(et, ev, tb))[-1500:])
         self.msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -2661,6 +2664,43 @@ class AetherApp(tk.Tk):
                                             f"تحديث {res['latest']} نزل — هيشتغل المرة الجاية.", "ok")))
                 return
             bb("update_check", ok=False, error=f"offline: {last}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_driver_pack(self) -> None:
+        """Keep the Windows network drivers on the USB complete (background, resumes)."""
+        if not self.cfg.get("driver_pack", True) or not is_linux():
+            return
+
+        def worker() -> None:
+            last = ""
+            try:
+                import aether_drivers as drv  # type: ignore
+                root = drv.usb_root(self.report_dir)
+                if root is None:
+                    return
+                if drv.install_files(Path(__file__).resolve().parent, root):
+                    bb("driver_pack", files="updated")
+                if not drv.missing(root):
+                    return
+            except Exception as exc:
+                bb("driver_pack", ok=False, error=str(exc)[-200:])
+                return
+            for i in range(80):  # ~40 minutes: Wi-Fi can take a while after boot
+                time.sleep(20 if i == 0 else 30)
+                fix_clock()
+                try:
+                    n = drv.download_missing(root, log=lambda ev, **kw: bb(ev, **kw))
+                except OSError as exc:  # offline or cut: carry on where it stopped
+                    last = str(exc)[-200:]
+                    continue
+                except Exception as exc:
+                    bb("driver_pack", ok=False, error=str(exc)[-200:])
+                    return
+                bb("driver_pack", ok=True, downloaded=n)
+                self.msg_q.put(("log", ("Windows network drivers are ready on the USB. "
+                                        "تعريفات الواي فاي للويندوز جاهزة على الفلاشة.", "ok")))
+                return
+            bb("driver_pack", ok=False, error=f"offline: {last}")
         threading.Thread(target=worker, daemon=True).start()
 
     def _tick(self) -> None:
