@@ -333,6 +333,13 @@ foreach ($f in @("Update-Aether.cmd", "update_aether.ps1")) {
     if (Test-Path $src) { Copy-Item $src (Join-Path $target $f) -Force; Write-Ok $f }
 }
 
+# Network drivers for Windows: Aether downloads the packages itself at the first online start.
+$drvDir = Join-Path $target "Drivers"
+New-Item -ItemType Directory -Force -Path $drvDir | Out-Null
+foreach ($f in @("drivers.json", "install_drivers.ps1")) { Copy-Item (Join-Path $Root "app\$f") (Join-Path $drvDir $f) -Force }
+Copy-Item (Join-Path $Root "app\Install-Drivers.cmd") (Join-Path $target "Install-Drivers.cmd") -Force
+Write-Ok "Drivers\ + Install-Drivers.cmd"
+
 $readme = Join-Path $Root "docs\README-FIRST.txt"
 if (Test-Path $readme) {
     Copy-Item $readme (Join-Path $target "README-FIRST.txt") -Force

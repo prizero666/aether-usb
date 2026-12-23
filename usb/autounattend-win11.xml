@@ -211,6 +211,11 @@
           <Description>PRIZERO: rename PC from BIOS serial + Egypt timezone</Description>
           <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -Command "$sn=(Get-CimInstance Win32_BIOS).SerialNumber -replace '[^A-Za-z0-9-]',''; if($sn.Length -gt 12){$sn=$sn.Substring(0,12)}; if($sn){Rename-Computer -NewName ('PZ-'+$sn) -Force}; Set-TimeZone -Id 'Egypt Standard Time'; powercfg /change standby-timeout-ac 0; powercfg /change monitor-timeout-ac 10"</CommandLine>
         </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>2</Order>
+          <Description>PRIZERO: install missing network drivers from the USB</Description>
+          <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -Command "foreach($d in (Get-PSDrive -PSProvider FileSystem)){$f=Join-Path $d.Root 'Drivers\install_drivers.ps1'; if(Test-Path $f){&amp; $f -FromSetup; break}}"</CommandLine>
+        </SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>
