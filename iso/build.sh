@@ -28,7 +28,7 @@ lb clean --purge || true
 # edit in app/ cannot be left out of the ISO.
 cp -f ../app/aether_diag.py ../app/aether_hw.py ../app/aether_qr.py ../app/aether_config.json \
       ../app/aether_update.py ../app/aether_launch.py ../app/VERSION \
-      ../app/aether_drivers.py ../app/drivers.json ../app/install_drivers.ps1 ../app/Install-Drivers.cmd \
+      ../app/aether_drivers.py ../app/aether_boot.py ../app/drivers.json ../app/install_drivers.ps1 ../app/Install-Drivers.cmd \
       config/includes.chroot/opt/aether/
 
 lb config \

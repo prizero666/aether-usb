@@ -59,9 +59,11 @@ from tkinter import ttk, font
 
 try:
     import aether_hw as hw
+    import aether_boot as aboot
 except Exception:  # allows running from a different cwd
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import aether_hw as hw  # type: ignore
+    import aether_boot as aboot  # type: ignore
 
 try:
     import aether_qr as aqr
@@ -110,6 +112,7 @@ STEP_ORDER = [
     ("USB", "USB ports", False),
     ("Storage", "Hard disk health", True),
     ("Battery", "Battery & Charger", True),
+    ("Exterior", "Outside condition", True),
 ]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -435,7 +438,8 @@ def verdict_from(score: int, results: Dict[str, str]) -> str:
 
 
 def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, Any],
-                notes: str = "", report_id: Optional[str] = None) -> Dict[str, Any]:
+                notes: str = "", report_id: Optional[str] = None,
+                exterior: str = "") -> Dict[str, Any]:
     serial = str(specs.get("device", {}).get("serial") or "UNKNOWN")
     rid = report_id or f"AETH-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{safe_name(serial[-6:])}"
     score, reasons = compute_score(specs, results)
@@ -469,6 +473,8 @@ def make_report(specs: Dict[str, Any], results: Dict[str, str], cfg: Dict[str, A
         "tests": results,
         "score": score,
         "grade": grade,
+        # A / B / C chosen by the technician after looking at the outside of the laptop.
+        "exterior_grade": exterior or None,
         "verdict": verdict,
         "reasons": reasons,
         "title": specs.get("title", ""),
@@ -518,6 +524,7 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "dlife": s.get("storage", {}).get("life_percent"),
         "dhealth": s.get("storage", {}).get("health"),
         "grade": report.get("grade"),
+        "ext": report.get("exterior_grade") or None,
         "score": report.get("score"),
         "verdict": report.get("verdict"),
         # Test results ride in the QR too, so the intake system gets them even
@@ -528,7 +535,8 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "bdes": (s.get("battery", {}).get("batteries") or [{}])[0].get("design_wh"),
         "bcyc": (s.get("battery", {}).get("batteries") or [{}])[0].get("cycle_count") or None,
         "kbl": s.get("inputs", {}).get("keyboard_backlight"),
-        "tn": report.get("test_notes") or None,
+        # short notes only: a long one would push the QR past the size a phone can read
+        "tn": {k: str(v)[:70] for k, v in (report.get("test_notes") or {}).items()} or None,
         "fpr": s.get("inputs", {}).get("fingerprint") or None,
         "irc": s.get("radios", {}).get("ir_camera") or None,
         "touch": s.get("inputs", {}).get("touchscreen"),
@@ -554,7 +562,7 @@ def make_qr_png(report: Dict[str, Any], cfg: Dict[str, Any], path: Path) -> Tupl
         d = report.get("device", {}) or {}
         payload = json.dumps({
             "v": 1, "id": report.get("id"), "sn": d.get("serial"),
-            "grade": report.get("grade"), "score": report.get("score"),
+            "grade": report.get("grade"), "ext": report.get("exterior_grade"), "score": report.get("score"),
             "verdict": report.get("verdict"),
         }, separators=(",", ":"), ensure_ascii=False)
         matrix, version = aqr.make_qr(payload, ecc=ecc)
@@ -609,9 +617,11 @@ def write_reports(report: Dict[str, Any], report_dir: Path, cfg: Dict[str, Any],
 
     tests_html = []
     for k, v in tests.items():
-        color = GREEN if v == "Passed" else (YELLOW if v == "Skipped" else RED)
+        color = GREEN if v == "Passed" else (YELLOW if v == "Skipped" else MUTED if v == "Not present" else RED)
+        note = (report.get("test_notes") or {}).get(k)
         tests_html.append(
-            f"<div class='test'><span>{html_escape(k)}</span>"
+            f"<div class='test'><span>{html_escape(k)}"
+            + (f"<br><small style='color:{YELLOW}'>{html_escape(note)}</small>" if note else "") + "</span>"
             f"<b style='color:{color}'>{html_escape(v)}</b></div>"
         )
 
@@ -683,7 +693,7 @@ td.v {{ font-weight:600; direction:ltr; text-align:left; }}
   <div style="text-align:center">
     <div class="score">{score}<span style="font-size:15px">/100</span></div>
     <div class="badge">{html_escape(verdict)}</div>
-    <div class="sub">Grade {html_escape(report.get('grade'))}</div>
+    <div class="sub">Grade {html_escape(report.get('grade'))} · Outside {html_escape(report.get('exterior_grade') or '—')}</div>
   </div>
 </div>
 
@@ -723,6 +733,8 @@ td.v {{ font-weight:600; direction:ltr; text-align:left; }}
   {f'<div class="card"><h2>صورة الكاميرا / Camera</h2><img class="snap" src="data:image/jpeg;base64,{snap_b64}"></div>' if snap_b64 else ''}
   <div class="card"><h2>الملخص / Summary</h2>
     <div class="kv">Grade: <b>{html_escape(report.get('grade'))}</b></div>
+    <div class="kv">الحالة الخارجية / Outside condition: <b>{html_escape(report.get('exterior_grade') or '—')}</b>
+      {html_escape((report.get('test_notes') or {}).get('Exterior') or '')}</div>
     <div class="kv">Score: <b>{score}</b></div>
     <div class="kv">Verdict: <b>{html_escape(verdict)}</b></div>
     <div class="kv">Reasons: {html_escape(', '.join(report.get('reasons', [])) or '—')}</div>
@@ -1014,6 +1026,9 @@ class TestWindow(tk.Toplevel):
                    command=lambda: self.finish("Skipped")).pack(side="right", padx=4)
         if extra is not None:
             extra.pack(side="left")
+        if self.parent.can_redo():
+            ttk.Button(f, text="↻ Redo an earlier test", style="Skip.TButton",
+                       command=lambda: self.finish("Redo")).pack(side="left", padx=8)
         return f
 
     def finish(self, result: str) -> None:
@@ -2133,27 +2148,213 @@ class BluetoothTestWindow(RadioTestWindow):
 
 
 class TouchscreenTestWindow(TestWindow):
-    """Draw with a finger on the screen; touches arrive as pointer events."""
+    """The whole panel is a grid: every square must turn green under a finger.
+    Field request 23/12: cover the full screen, and three results — all of it
+    works, some parts are dead, or no touch at all."""
+
+    CELL = 110  # about 2 cm on a 14" Full HD panel
 
     def __init__(self, parent: "AetherApp"):
         super().__init__(parent, "Touchscreen Test", "980x680")
-        name = (parent.specs.get("inputs", {}) or {}).get("touchscreen_name", "")
-        self.header("TOUCHSCREEN TEST", f"Touch and drag with your FINGER across the whole box, corners included. Device: {name}")
-        self.canvas = tk.Canvas(self, bg=BG2, highlightbackground=BG3, highlightthickness=2)
-        self.canvas.pack(fill="both", expand=True, padx=18, pady=10)
+        self.attributes("-fullscreen", True)
+        self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight()}+0+0")
         self.cells: set = set()
-        self.status = ttk.Label(self, text="Waiting for touch...", style="Muted.TLabel")
-        self.status.pack(anchor="w", padx=18)
-        for seq in ("<B1-Motion>", "<Button-1>"):
-            self.canvas.bind(seq, self.on_touch)
-        self.footer()
+        self.panel = False
+        self._press: Optional[Tuple[int, int]] = None
+        self._moved = False
+        self.w = self.h = 0
+        self.canvas = tk.Canvas(self, bg=BG2, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", self.on_size)
+        self.canvas.bind("<Button-1>", self.on_down)
+        self.canvas.bind("<B1-Motion>", self.on_touch)
+        self.canvas.bind("<ButtonRelease-1>", self.on_up)
+        for seq in ("<Escape>", "<Return>", "<space>"):
+            self.bind(seq, lambda e: self.ask_result())
+
+    # -- grid --
+    def on_size(self, e: tk.Event) -> None:
+        if (e.width, e.height) == (self.w, self.h):
+            return
+        self.w, self.h = e.width, e.height
+        self.cols = max(8, round(self.w / self.CELL))
+        self.rows = max(5, round(self.h / self.CELL))
+        self.cells = set()
+        self.ask_result() if self.panel else self.draw_grid()
+
+    def _box(self, c: int, r: int, x0: float = 0, y0: float = 0, w: float = 0, h: float = 0) -> Tuple[float, ...]:
+        w, h = w or self.w, h or self.h
+        return (x0 + c * w / self.cols, y0 + r * h / self.rows,
+                x0 + (c + 1) * w / self.cols, y0 + (r + 1) * h / self.rows)
+
+    def draw_grid(self) -> None:
+        self.panel = False
+        self.canvas.configure(cursor="")
+        self.canvas.delete("all")
+        self.squares = {(c, r): self.canvas.create_rectangle(
+            *self._box(c, r), fill=GREEN if (c, r) in self.cells else BG2, outline=BG3)
+            for c in range(self.cols) for r in range(self.rows)}
+        cx, cy = self.w // 2, self.h // 2
+        self.canvas.create_text(cx, cy - 78, text="Slide your FINGER over every square, edges and corners too",
+                                fill=TEXT, font=(FONT, 17, "bold"))
+        self.count = self.canvas.create_text(cx, cy - 42, text="", fill=TEXT, font=(FONT, 14))
+        self.done_box = (cx - 170, cy - 14, cx + 170, cy + 46)
+        self.canvas.create_rectangle(*self.done_box, fill=BRAND, outline="")
+        self.canvas.create_text(cx, cy + 16, text="Tap here when finished", fill="#08111f", font=(FONT, 15, "bold"))
+        self.canvas.create_text(cx, cy + 74, text="(no touch at all? click it with the touchpad, or press Enter)",
+                                fill=TEXT, font=(FONT, 11))
+        self._count()
+
+    def _count(self) -> None:
+        self.canvas.itemconfigure(self.count, text=f"{len(self.cells)} / {self.cols * self.rows} squares")
+
+    def on_down(self, e: tk.Event) -> None:
+        self._press, self._moved = (e.x, e.y), False
+        self.on_touch(e)
 
     def on_touch(self, e: tk.Event) -> None:
-        self.canvas.create_oval(e.x - 6, e.y - 6, e.x + 6, e.y + 6, fill=GREEN, outline="")
-        w, h = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
-        self.cells.add((min(3, e.x * 4 // w), min(2, e.y * 3 // h)))
-        self.status.configure(text=f"Touched {len(self.cells)}/12 areas of the screen"
-                              + ("  — all areas respond, press PASS." if len(self.cells) >= 12 else ""))
+        if self.panel or not self.w or self._press is None:
+            return
+        if abs(e.x - self._press[0]) + abs(e.y - self._press[1]) > 25:
+            self._moved = True
+        cell = (int(e.x * self.cols // self.w), int(e.y * self.rows // self.h))
+        if cell in self.squares and cell not in self.cells:
+            self.cells.add(cell)
+            self.canvas.itemconfigure(self.squares[cell], fill=GREEN)
+            self._count()
+
+    def on_up(self, e: tk.Event) -> None:
+        press, self._press = self._press, None
+        if self.panel or press is None:
+            return
+        if len(self.cells) >= self.cols * self.rows:
+            self.after(300, self.ask_result)
+            return
+        x0, y0, x1, y1 = self.done_box
+        # a tap on the button, not a finger sliding across it
+        if not self._moved and x0 <= e.x <= x1 and y0 <= e.y <= y1:
+            self.ask_result()
+
+    # -- result --
+    def dead_zones(self) -> str:
+        """Where the missed squares are, in words: 'top left, bottom right'."""
+        names = []
+        for r, v in enumerate(("top", "middle", "bottom")):
+            for c, h in enumerate(("left", "centre", "right")):
+                if any((x, y) not in self.cells and x * 3 // self.cols == c and y * 3 // self.rows == r
+                       for x in range(self.cols) for y in range(self.rows)):
+                    names.append(f"{v} {h}")
+        return ", ".join(names)
+
+    def ask_result(self) -> None:
+        if self.panel or not self.w:
+            return
+        self.panel = True
+        total = self.cols * self.rows
+        missed = total - len(self.cells)
+        cv = self.canvas
+        cv.delete("all")
+        cx = self.w // 2
+        cv.create_text(cx, 46, text="TOUCHSCREEN RESULT", fill=BRAND, font=(FONT, 26, "bold"))
+        cv.create_text(cx, 88, text=("Every square answered." if not missed else
+                                     f"{missed} of {total} squares did not answer (red). Missed them by mistake? Continue the test."),
+                       fill=TEXT, font=(FONT, 14))
+        mh = max(120, self.h - 330)
+        mw = min(self.w - 80, mh * self.w / self.h)
+        mh = mw * self.h / self.w
+        for c in range(self.cols):
+            for r in range(self.rows):
+                cv.create_rectangle(*self._box(c, r, cx - mw / 2, 116, mw, mh), outline=BG,
+                                    fill=GREEN if (c, r) in self.cells else RED)
+        y = self.h - 130
+        bw = min(300, (self.w - 80) // 3)
+        self._button(cx - bw - 16, y, bw, "ALL WORKING  ✓", GREEN, lambda: self.done("all"))
+        self._button(cx, y, bw, "SOME PARTS DEAD  !", YELLOW, lambda: self.done("parts"))
+        self._button(cx + bw + 16, y, bw, "NO TOUCH AT ALL  ✕", RED, lambda: self.done("none"))
+        y += 72
+        self._button(cx - bw - 16, y, bw, "Continue the test", BG3, self.draw_grid, TEXT)
+        self._button(cx, y, bw, "Skip", BG3, lambda: self.finish("Skipped"), TEXT)
+        if self.parent.can_redo():
+            self._button(cx + bw + 16, y, bw, "↻ Redo an earlier test", BG3, lambda: self.finish("Redo"), TEXT)
+
+    def _button(self, x: float, y: float, w: float, text: str, color: str, cmd: Any, fg: str = "#08111f") -> None:
+        box = self.canvas.create_rectangle(x - w / 2, y - 28, x + w / 2, y + 28, fill=color, outline="")
+        label = self.canvas.create_text(x, y, text=text, fill=fg, font=(FONT, 13, "bold"))
+        for item in (box, label):
+            self.canvas.tag_bind(item, "<Button-1>", lambda e, c=cmd: self.after(10, c))
+
+    def done(self, what: str) -> None:
+        total = self.cols * self.rows
+        bb("touchscreen_result", result=what, touched=len(self.cells), total=total, dead=self.dead_zones())
+        if what == "parts":
+            self.parent.test_notes["Touchscreen"] = "Some parts of the touchscreen do not work" + (
+                f": {self.dead_zones()}" if self.dead_zones() else "")
+        elif what == "none":
+            self.parent.test_notes["Touchscreen"] = "No touch at all"
+        self.finish("Passed" if what == "all" else "Failed")
+
+
+class ExteriorWindow(TestWindow):
+    """Outside condition, A / B / C.  Mandatory: there is no skip and the window
+    can't be closed without an answer (field request 23/12)."""
+
+    GRADES = [
+        ("A", GREEN, "Very clean", "No dents or cracks.\nLight marks at most."),
+        ("B", YELLOW, "Normal use", "Visible scratches or worn edges.\nNothing broken."),
+        ("C", RED, "Clear damage", "Dent, crack, broken part\nor deep scratches."),
+    ]
+
+    def __init__(self, parent: "AetherApp"):
+        super().__init__(parent, "Outside condition", "900x600")
+        self.header("OUTSIDE CONDITION", "Close the lid and look: lid, base, edges, hinges, screen frame, "
+                                         "keyboard area, screws and rubber feet. Then choose.")
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.unbind("<Escape>")
+        self.picked = parent.exterior
+        row = ttk.Frame(self, padding=(18, 10))
+        row.pack(fill="both", expand=True)
+        self.cards: Dict[str, tk.Frame] = {}
+        for i, (g, color, title, text) in enumerate(self.GRADES):
+            row.columnconfigure(i, weight=1, uniform="g")
+            card = tk.Frame(row, bg=BG2, highlightthickness=4, highlightbackground=BG3, cursor="hand2")
+            card.grid(row=0, column=i, sticky="nsew", padx=8, pady=4)
+            parts = [tk.Label(card, text=g, bg=BG2, fg=color, font=(FONT, 56, "bold")),
+                     tk.Label(card, text=title, bg=BG2, fg=TEXT, font=(FONT, 15, "bold")),
+                     tk.Label(card, text=text, bg=BG2, fg=MUTED, font=(FONT, 11), justify="center")]
+            for w in [card] + parts:
+                w.bind("<Button-1>", lambda e, g=g: self.pick(g))
+            for i, w in enumerate(parts):
+                w.pack(pady=(24 if i == 0 else 6, 6), padx=6)
+            self.cards[g] = card
+        row.rowconfigure(0, weight=1)
+        ttk.Label(self, text="What is wrong outside? (optional — for example: dent on the lid, missing screw)",
+                  style="Muted.TLabel").pack(anchor="w", padx=26)
+        self.note = tk.Entry(self, bg=BG2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 13))
+        self.note.pack(fill="x", padx=26, pady=(4, 8), ipady=6)
+        self.note.insert(0, parent.exterior_note)
+        foot = ttk.Frame(self, padding=12)
+        foot.pack(side="bottom", fill="x")
+        self.save = ttk.Button(foot, text="Choose A, B or C first", style="Action.TButton",
+                               command=self.store, state="disabled")
+        self.save.pack(side="right", padx=4)
+        if parent.can_redo():
+            ttk.Button(foot, text="↻ Redo an earlier test", style="Skip.TButton",
+                       command=lambda: self.finish("Redo")).pack(side="left", padx=8)
+        if self.picked:
+            self.pick(self.picked)
+
+    def pick(self, g: str) -> None:
+        self.picked = g
+        for k, card in self.cards.items():
+            card.configure(highlightbackground=BRAND if k == g else BG3)
+        self.save.configure(state="normal", text=f"Save condition {g}")
+
+    def store(self) -> None:
+        if not self.picked:
+            return
+        self.parent.exterior = self.picked
+        self.parent.exterior_note = self.note.get().strip()
+        self.finish("Done")
 
 
 class SensorInfoWindow(TestWindow):
@@ -2442,6 +2643,9 @@ class AetherApp(tk.Tk):
         self.specs: Dict[str, Any] = {}
         self.results: Dict[str, str] = {}
         self.test_notes: Dict[str, str] = {}
+        self.exterior = ""
+        self.exterior_note = ""
+        self.revision = 0
         self.report: Optional[Dict[str, Any]] = None
         self.report_files: Dict[str, Path] = {}
         self.current_step = -1
@@ -2511,6 +2715,11 @@ class AetherApp(tk.Tk):
         self.clock = ttk.Label(head, text="", style="Sub.TLabel")
         self.clock.pack(side="right", anchor="ne")
 
+        # Packed before the body so small screens (1366x768) never push it out.
+        self.bottom = ttk.Frame(root)
+        self.bottom.pack(side="bottom", fill="x", pady=(12, 0))
+        tight = self.winfo_screenheight() < 880
+
         body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=0, minsize=310)
@@ -2520,11 +2729,11 @@ class AetherApp(tk.Tk):
         # steps card
         steps_card = ttk.Frame(body, style="Card.TFrame", padding=12)
         steps_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        ttk.Label(steps_card, text="INTAKE STEPS", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        ttk.Label(steps_card, text="INTAKE STEPS", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 2 if tight else 8))
         self.step_widgets: Dict[str, Tuple[ttk.Label, ttk.Label]] = {}
         for key, label, required in STEP_ORDER:
             row = ttk.Frame(steps_card, style="Card.TFrame")
-            row.pack(fill="x", pady=3)
+            row.pack(fill="x", pady=0 if tight else 3)
             icon = ttk.Label(row, text="○", style="Step.TLabel", width=2)
             icon.pack(side="left")
             name = ttk.Label(row, text=label, style="Step.TLabel")
@@ -2532,22 +2741,33 @@ class AetherApp(tk.Tk):
             status = ttk.Label(row, text="waiting", style="StepMuted.TLabel")
             status.pack(side="right")
             self.step_widgets[key] = (icon, status)
-        ttk.Separator(steps_card).pack(fill="x", pady=10)
+        ttk.Separator(steps_card).pack(fill="x", pady=4 if tight else 10)
         self.progress = ttk.Progressbar(steps_card, maximum=100)
         self.progress.pack(fill="x")
         self.progress_label = ttk.Label(steps_card, text="0%", style="StepMuted.TLabel")
         self.progress_label.pack(anchor="e", pady=(4, 0))
-        ttk.Separator(steps_card).pack(fill="x", pady=10)
+        ttk.Separator(steps_card).pack(fill="x", pady=4 if tight else 10)
         self.start_btn = ttk.Button(steps_card, text="START INTAKE", style="Action.TButton",
                                     command=self.start_workflow)
         self.start_btn.pack(fill="x", pady=3)
-        ttk.Button(steps_card, text="Scan only (JSON)", style="Skip.TButton",
-                   command=self.scan_only).pack(fill="x", pady=3)
-        ttk.Button(steps_card, text="Open report folder", style="Skip.TButton",
-                   command=self.show_folder).pack(fill="x", pady=3)
-        self.reboot_btn = ttk.Button(steps_card, text=f"Reboot → {self.cfg.get('windows_label', 'Windows')}",
+        tools = ttk.Frame(steps_card, style="Card.TFrame")
+        tools.pack(fill="x", pady=3)
+        ttk.Button(tools, text="Scan only", style="Skip.TButton",
+                   command=self.scan_only).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(tools, text="Report folder", style="Skip.TButton",
+                   command=self.show_folder).pack(side="left", fill="x", expand=True, padx=(2, 0))
+        # Only shown when this laptop lets us restart into the USB menu; a button
+        # that lands in the laptop's own system is worse than none (field test 23/12).
+        self.usb_boot: Optional[Tuple[int, str]] = None
+        try:
+            self.usb_boot = aboot.usb_entry() if is_root() else None
+        except Exception:
+            bb("usb_boot_error", error=traceback.format_exc(limit=2))
+        bb("usb_boot", entry=self.usb_boot)
+        self.reboot_btn = ttk.Button(steps_card, text="Restart → USB menu (install Windows)",
                                      style="Skip.TButton", command=self.reboot)
-        self.reboot_btn.pack(fill="x", pady=3)
+        if self.usb_boot or self.demo:
+            self.reboot_btn.pack(fill="x", pady=3)
         # Field test 9/12: a way out without holding the power button.
         exit_row = ttk.Frame(steps_card, style="Card.TFrame")
         exit_row.pack(fill="x", pady=3)
@@ -2569,12 +2789,19 @@ class AetherApp(tk.Tk):
         self.log.tag_configure("accent", foreground=BRAND)
 
         # bottom summary strip
-        self.bottom = ttk.Frame(root)
-        self.bottom.pack(fill="x", pady=(12, 0))
         self.summary_label = ttk.Label(
             self.bottom, text="Ready. The test runs automatically in a few seconds.",
             style="Sub.TLabel")
         self.summary_label.pack(side="left")
+        # Field request 23/12: Close on the summary must not lose the QR, and one
+        # test can be repeated without running all of them again.
+        self.show_btn = ttk.Button(self.bottom, text="▣ Show report & QR", style="Action.TButton",
+                                   command=self._show_summary)
+        self.redo_btn = ttk.Button(self.bottom, text="↻ Redo a test", style="Skip.TButton", command=self.redo)
+
+    def _report_buttons(self, show: bool) -> None:
+        for b in (self.show_btn, self.redo_btn):
+            b.pack(side="right", padx=4) if show else b.pack_forget()
 
     def toggle_fullscreen(self, _event: Any = None) -> None:
         try:
@@ -2738,7 +2965,7 @@ class AetherApp(tk.Tk):
         icon, st = self.step_widgets[key]
         colors = {"running": (YELLOW, "▶"), "Passed": (GREEN, "✓"),
                   "Failed": (RED, "✕"), "Skipped": (MUTED, "—"),
-                  "waiting": (MUTED, "○"), "Error": (RED, "!"),
+                  "waiting": (MUTED, "○"), "Error": (RED, "!"), "Done": (GREEN, "✓"),
                   "Not present": (MUTED, "–")}
         color, glyph = colors.get(status, (MUTED, "○"))
         try:
@@ -2749,7 +2976,7 @@ class AetherApp(tk.Tk):
 
     def _set_progress(self) -> None:
         total = len(STEP_ORDER)
-        done = sum(1 for k, _, _ in STEP_ORDER if self.results.get(k) in ("Passed", "Failed", "Skipped", "Error", "Not present"))
+        done = sum(1 for k, _, _ in STEP_ORDER if self.results.get(k) in ("Passed", "Failed", "Skipped", "Error", "Not present") or (k == "Exterior" and self.exterior))
         pct = int(done / total * 100) if total else 0
         try:
             self.progress["value"] = pct
@@ -2764,10 +2991,15 @@ class AetherApp(tk.Tk):
             return
         self.running = True
         self.results = {}
+        self.test_notes = {}
+        self.exterior = self.exterior_note = ""
+        self.revision = 0
+        self._report_buttons(False)
         self.report = None
         self.report_files = {}
         self.start_btn.configure(state="disabled")
         self.summary_label.configure(text="Scanning hardware...")
+        self.device_label.configure(text="Scanning hardware...")
         for key, _, _ in STEP_ORDER:
             self._set_step(key, "waiting", "waiting")
         self._set_progress()
@@ -2821,12 +3053,90 @@ class AetherApp(tk.Tk):
         if self.current_step >= len(STEP_ORDER):
             self._finish()
             return
-        key, label, required = STEP_ORDER[self.current_step]
+        key, label, _required = STEP_ORDER[self.current_step]
+        self.summary_label.configure(text=f"Test {self.current_step + 1}/{len(STEP_ORDER)}: {label}")
+        while not self._run_test(key):
+            again = self._pick_test()
+            if again:
+                self._run_test(again)
+        self.after(150, self._next_test)
+
+    def can_redo(self) -> bool:
+        """Is there an earlier test to go back to?  Not while already redoing one."""
+        return self.running and not getattr(self, "_redoing", False) and bool(self._redo_list())
+
+    def _redo_list(self) -> List[Tuple[str, str, str]]:
+        out = []
+        for i, (key, label, _r) in enumerate(STEP_ORDER):
+            if self.running and i >= self.current_step:
+                break
+            res = f"Condition {self.exterior}" if key == "Exterior" and self.exterior else self.results.get(key)
+            if res and res != "Not present":
+                out.append((key, label, res))
+        return out
+
+    def _pick_test(self) -> str:
+        """Small list of the finished tests; returns the chosen one or ''."""
+        win = tk.Toplevel(self)
+        win.title("Redo a test")
+        win.configure(bg=BG)
+        win.transient(self)
+        win.attributes("-topmost", True)
+        chosen = {"key": ""}
+
+        def choose(key: str) -> None:
+            chosen["key"] = key
+            win.destroy()
+
+        ttk.Label(win, text="REDO WHICH TEST?", style="TestTitle.TLabel").pack(padx=30, pady=(16, 2))
+        ttk.Label(win, text="Only this test runs again. The other results stay as they are.",
+                  style="Muted.TLabel").pack(padx=30, pady=(0, 10))
+        grid = ttk.Frame(win, padding=(18, 0))
+        grid.pack()
+        for i, (key, label, res) in enumerate(self._redo_list()):
+            tk.Button(grid, text=f"{label}\n{res}", bg=BG3, activebackground="#2b3f60", activeforeground=TEXT,
+                      fg=RED if res in ("Failed", "Error") else YELLOW if res == "Skipped" else TEXT,
+                      relief="flat", width=22, height=2, font=(FONT, 11, "bold"),
+                      command=lambda k=key: choose(k)).grid(row=i // 3, column=i % 3, padx=4, pady=4)
+        ttk.Button(win, text="Cancel", style="Skip.TButton", command=win.destroy).pack(pady=14)
+        win.update_idletasks()
+        x = (self.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+        y = (self.winfo_screenheight() - win.winfo_reqheight()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        try:
+            win.wait_visibility()
+            win.grab_set()
+        except Exception:
+            pass
+        self.wait_window(win)
+        return chosen["key"]
+
+    def redo(self) -> None:
+        """Repeat one test after the report was made, then build the report again."""
+        if self.running or not self.report:
+            return
+        key = self._pick_test()
+        if not key:
+            self._show_summary()
+            return
+        bb("redo", test=key)
+        self.running = True
+        self.start_btn.configure(state="disabled")
+        self._report_buttons(False)
+        self._run_test(key)
+        self.revision += 1
+        self._finish()
+
+    def _run_test(self, key: str) -> bool:
+        """Run one test and store its result.  False = the technician asked to
+        go back to an earlier test instead."""
+        label = next(l for k, l, _ in STEP_ORDER if k == key)
         bb("test_start", test=key)
-        self._test_t0 = time.time()
+        t0 = time.time()
+        self._redoing = bool(self.results.get(key)) or (key == "Exterior" and bool(self.exterior))
+        old_note = self.test_notes.pop(key, None)
         self._set_step(key, "running", "running")
         self._log(f"--- {label} ---", "accent")
-        self.summary_label.configure(text=f"Test {self.current_step + 1}/{len(STEP_ORDER)}: {label}")
         self.update_idletasks()
 
         window = None
@@ -2855,8 +3165,7 @@ class AetherApp(tk.Tk):
                     self._set_step(key, "Not present", "not present")
                     self._set_progress()
                     self._log(f"{label}: not present on this laptop", "warn")
-                    self.after(100, self._next_test)
-                    return
+                    return True
                 window = TouchscreenTestWindow(self) if key == "Touchscreen" else \
                          SensorInfoWindow(self, "fp" if key == "Fingerprint" else "ir")
             elif key == "Wi-Fi":
@@ -2869,44 +3178,55 @@ class AetherApp(tk.Tk):
                 window = StorageTestWindow(self)
             elif key == "Battery":
                 window = BatteryTestWindow(self)
+            elif key == "Exterior":
+                window = ExteriorWindow(self)
         except Exception:
             bb("test_open_error", test=key, error=traceback.format_exc(limit=3))
             self._log(f"Could not open {label}: {traceback.format_exc(limit=3)}", "bad")
-            self.results[key] = "Error"
+            if key != "Exterior":
+                self.results[key] = "Error"
             self._set_step(key, "Error", "error")
             self._set_progress()
-            self.after(200, self._next_test)
-            return
-
-        if window is None:
-            self.results[key] = "Skipped"
-            self._set_step(key, "Skipped", "skipped")
-            self._set_progress()
-            self.after(100, self._next_test)
-            return
+            return True
 
         self.wait_window(window)
         result = window.result or "Skipped"
-        # Optional tests that are absent can be skipped without penalty; required
-        # tests still need an explicit result.
-        if key == "Webcam" and result == "Skipped" and not self.cfg.get("require_webcam", False):
-            result = "Skipped"
-        if key == "Bluetooth" and result == "Skipped" and not self.cfg.get("require_bluetooth", False):
-            result = "Skipped"
+        if result == "Redo":
+            if old_note:
+                self.test_notes[key] = old_note
+            self._set_step(key, "waiting", "waiting")
+            return False
+        seconds = round(time.time() - t0, 1)
+        if key == "Exterior":
+            if self.exterior_note:
+                self.test_notes[key] = self.exterior_note
+            bb("test_result", test=key, result=self.exterior, seconds=seconds)
+            self._set_step(key, "Done", f"condition {self.exterior}")
+            self._set_progress()
+            self._log(f"{label}: {self.exterior} {self.exterior_note}".rstrip(), "ok")
+            return True
         self.results[key] = result
-        bb("test_result", test=key, result=result, seconds=round(time.time() - getattr(self, "_test_t0", time.time()), 1))
-        self._set_step(key, result, result.lower())
+        bb("test_result", test=key, result=result, seconds=seconds)
+        partial = str(self.test_notes.get(key, "")).startswith("Some parts")
+        self._set_step(key, result, "some parts dead" if partial else result.lower())
         self._set_progress()
         tag = "ok" if result == "Passed" else ("bad" if result == "Failed" else "warn")
-        self._log(f"{label}: {result}", tag)
-        self.after(150, self._next_test)
+        note = self.test_notes.get(key)
+        self._log(f"{label}: {result}" + (f" — {note}" if note else ""), tag)
+        return True
 
     def _finish(self) -> None:
         self._log("=" * 62, "accent")
         self._log("All tests complete. Building report...", "accent")
         try:
-            self.report = make_report(self.specs, self.results, self.cfg,
-                                      notes=self.cfg.get("notes", ""))
+            # A redone test makes a new report (…-R2, -R3): the newest one wins in the
+            # system even when the first was already uploaded.
+            old = str((self.report or {}).get("id") or "")
+            rid = re.sub(r"-R\d+$", "", old) + f"-R{self.revision + 1}" if old and self.revision else None
+            self.report = make_report(self.specs, self.results, self.cfg, report_id=rid,
+                                      notes=self.cfg.get("notes", ""), exterior=self.exterior)
+            if old and rid:
+                mark_sent(self.report_dir, old)  # replaced: don't send the old one later
             if self.test_notes:
                 self.report["test_notes"] = dict(self.test_notes)
             bb("report_built", score=self.report.get("score"), grade=self.report.get("grade"), verdict=self.report.get("verdict"))
@@ -2925,6 +3245,9 @@ class AetherApp(tk.Tk):
             self._log(f"Score: {self.report['score']}/100 · Grade {self.report['grade']} · {self.report['verdict']}", "ok")
             bb("report_written", qr_version=(self.report.get("qr") or {}).get("version"),
                qr_len=len((self.report.get("qr") or {}).get("payload") or ""), report_id=self.report.get("id"))
+            self.start_btn.configure(state="normal")
+            self.running = False
+            self._report_buttons(True)
             self._show_summary()
             self._upload_async()
         except Exception:
@@ -2953,7 +3276,7 @@ class AetherApp(tk.Tk):
         ttk.Label(head, text="INTAKE COMPLETE", style="Title.TLabel").pack(anchor="w")
         rep = self.report
         color = GREEN if rep["verdict"] == "READY FOR SALE" else (YELLOW if "REPAIR" in rep["verdict"] else RED)
-        ttk.Label(head, text=f"{rep['score']}/100  ·  Grade {rep['grade']}  ·  {rep['verdict']}",
+        ttk.Label(head, text=f"{rep['score']}/100  ·  Tests {rep['grade']}  ·  Outside {rep.get('exterior_grade') or '—'}  ·  {rep['verdict']}",
                   style="Sub.TLabel").pack(anchor="w", pady=(4, 0))
         ttk.Label(head, text=f"Report: {self.report_files.get('html', '')}",
                   style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
@@ -2982,13 +3305,18 @@ class AetherApp(tk.Tk):
             ttk.Label(row, text=("—" if v in (None, "") else str(v)),
                       style="SpecValue.TLabel").pack(side="left")
         ttk.Label(left, text="Tests", style="CardTitle.TLabel").pack(anchor="w", pady=(12, 4))
-        for k, v in rep["tests"].items():
-            row = ttk.Frame(left)
-            row.pack(fill="x", pady=1)
-            ttk.Label(row, text=k, width=18).pack(side="left")
-            ttk.Label(row, text=v, foreground=GREEN if v == "Passed" else (YELLOW if v == "Skipped" else RED)).pack(side="left")
+        grid = ttk.Frame(left)
+        grid.pack(fill="x")
+        half = (len(rep["tests"]) + 1) // 2
+        for i, (k, v) in enumerate(rep["tests"].items()):  # two columns: notes must stay visible at 768 px
+            row = ttk.Frame(grid)
+            row.grid(row=i % half, column=i // half, sticky="w", padx=(0, 24), pady=1)
+            ttk.Label(row, text=k, width=14).pack(side="left")
+            ttk.Label(row, text=v, foreground=GREEN if v == "Passed" else (YELLOW if v == "Skipped" else MUTED if v == "Not present" else RED)).pack(side="left")
+        for k, note in (rep.get("test_notes") or {}).items():
+            ttk.Label(left, text=f"{k}: {note}", foreground=YELLOW, wraplength=max(300, ww - 560)).pack(anchor="w")
         ttk.Label(left, text="Technician notes", style="Muted.TLabel").pack(anchor="w", pady=(12, 4))
-        self.notes_text = tk.Text(left, height=4, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT)
+        self.notes_text = tk.Text(left, height=2 if sh < 880 else 4, bg=BG2, fg=TEXT, relief="flat", insertbackground=TEXT)
         self.notes_text.pack(fill="x")
         self.notes_text.insert("1.0", rep.get("notes", ""))
         ttk.Button(left, text="Save notes & regenerate", style="Skip.TButton",
@@ -3001,7 +3329,7 @@ class AetherApp(tk.Tk):
             qr_file = Path(str(self.report_files["qr"]))
             if qr_payload:
                 matrix, _v = aqr.make_qr(qr_payload, ecc=str(self.cfg.get("qr_ecc", "M")).upper())
-                room = max(200, min(440, wh - 300))
+                room = max(200, min(440, wh - 370))
                 scale = max(2, room // (len(matrix) + 8))
                 qr_file = Path(tempfile.gettempdir()) / "aether_summary_qr.png"
                 aqr.save_png(str(qr_file), matrix, scale=scale, border=4)
@@ -3011,15 +3339,16 @@ class AetherApp(tk.Tk):
         except Exception:
             ttk.Label(right, text="QR saved to file").pack()
         ttk.Label(right, text="Scan with the intake system", style="Muted.TLabel").pack(pady=6)
-        ttk.Button(right, text="Open report folder", style="Action.TButton",
-                   command=self.show_folder).pack(fill="x", pady=4)
         ttk.Button(right, text="Upload now", style="Skip.TButton",
                    command=self._upload_now).pack(fill="x", pady=4)
+        ttk.Button(right, text="↻ Redo a test", style="Skip.TButton",
+                   command=lambda: (win.destroy(), self.redo())).pack(fill="x", pady=4)
         ttk.Button(right, text="New intake", style="Skip.TButton",
                    command=lambda: (win.destroy(), self._reset())).pack(fill="x", pady=4)
         ttk.Button(right, text="Close", style="Skip.TButton",
                    command=win.destroy).pack(fill="x", pady=4)
-        win.protocol("WM_DELETE_WINDOW", lambda: (win.destroy(), self._reset()))
+        ttk.Label(right, text="Closed by mistake? Press «Show report & QR».",
+                  style="Muted.TLabel", wraplength=300, justify="center").pack()
         self.summary_label.configure(text=f"Done: {rep['verdict']} · {rep['score']}/100 · {rep['grade']}")
         self.start_btn.configure(state="normal")
         self.running = False
@@ -3093,17 +3422,10 @@ class AetherApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _reset(self) -> None:
+        """Ready for a new run.  The last report stays reachable until START is pressed."""
         self.running = False
-        self.specs = {}
-        self.results = {}
-        self.report = None
-        self.report_files = {}
         self.current_step = -1
-        self.device_label.configure(text="Scanning hardware...")
         self.summary_label.configure(text="Ready. Press START INTAKE.")
-        for key, _, _ in STEP_ORDER:
-            self._set_step(key, "waiting", "waiting")
-        self._set_progress()
         self.start_btn.configure(state="normal")
 
     def start_demo(self) -> None:
@@ -3114,10 +3436,12 @@ class AetherApp(tk.Tk):
             "Bluetooth": "Passed", "USB": "Passed", "Storage": "Passed", "Battery": "Passed",
         }
         self.device_label.configure(text="DEMO · HP EliteBook 840 G8 · SN DEMO1234")
-        self.report = make_report(self.specs, self.results, self.cfg,
+        self.exterior = "B"
+        self.report = make_report(self.specs, self.results, self.cfg, exterior=self.exterior,
                                   notes="Demo report generated without hardware.")
         self.report_files = write_reports(self.report, self.report_dir, self.cfg)
         self._log(f"Demo report: {self.report_files['html']}", "ok")
+        self._report_buttons(True)
         self._show_summary()
 
     def show_folder(self) -> None:
@@ -3138,20 +3462,32 @@ class AetherApp(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Reboot")
         win.configure(bg=BG)
-        win.geometry("520x240")
+        win.geometry("640x240")
         win.transient(self)
         win.grab_set()
         win.attributes("-topmost", True)
-        ttk.Label(win, text="REBOOT TO WINDOWS?", style="TestTitle.TLabel").pack(pady=(18, 6))
-        ttk.Label(win, text="Make sure the report is saved.\nThe USB stays in the laptop; "
-                            "choose the Windows ISO from the Ventoy menu.",
+        ttk.Label(win, text="RESTART INTO THE USB MENU?", style="TestTitle.TLabel").pack(pady=(18, 6))
+        ttk.Label(win, text="Leave the USB in. No F12 needed: the USB menu opens by itself.\n"
+                            "There, press ↓ within 5 seconds and choose «Install Windows».",
                   style="Sub.TLabel", justify="center").pack()
         row = ttk.Frame(win)
         row.pack(pady=18)
         ttk.Button(row, text="Cancel", style="Skip.TButton", command=win.destroy).pack(side="left", padx=6)
         def do() -> None:
             win.destroy()
-            self._log("Rebooting...", "warn")
+            ok, err = False, ""
+            try:
+                ok = bool(self.usb_boot) and aboot.set_boot_next(self.usb_boot[0])
+            except Exception as e:
+                err = str(e)
+            bb("usb_reboot", ok=ok, entry=self.usb_boot, error=err)
+            if not ok:
+                self.reboot_btn.pack_forget()
+                self._log("This laptop did not accept a restart into the USB. Use Restart and press "
+                          "F12 (Dell / Lenovo) or F9 (HP).", "bad")
+                self.summary_label.configure(text="Use Restart, then F12 (Dell / Lenovo) or F9 (HP).")
+                return
+            self._log("Restarting into the USB menu...", "warn")
             try:
                 os.sync()
             except Exception:
@@ -3169,7 +3505,7 @@ class AetherApp(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Shut down" if action == "poweroff" else "Restart")
         win.configure(bg=BG)
-        win.geometry("520x230")
+        win.geometry("680x230")
         win.transient(self)
         win.attributes("-topmost", True)
         try:
@@ -3182,7 +3518,7 @@ class AetherApp(tk.Tk):
         ttk.Label(win, text=("The intake is NOT finished — its results will be lost.\n" if unfinished else
                              "The report is saved on the USB.\n") +
                   ("You can unplug the USB after the screen turns off." if action == "poweroff"
-                   else "Leave the USB in to start Aether again, or unplug it to start Windows."),
+                   else "The laptop starts its own system. For the USB menu press F12 (Dell / Lenovo) or F9 (HP)."),
                   style="Sub.TLabel", justify="center").pack()
         row = ttk.Frame(win)
         row.pack(pady=18)
