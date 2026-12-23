@@ -85,3 +85,9 @@ def set_boot_next(num: int) -> bool:
     finally:
         os.close(fd)
     return _u16("BootNext") == num
+
+
+def can_open_bios() -> bool:
+    """Does this laptop let us restart straight into its BIOS setup?"""
+    raw = _read("OsIndicationsSupported")
+    return bool(raw) and bool(raw[0] & 1)
