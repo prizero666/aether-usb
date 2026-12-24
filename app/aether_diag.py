@@ -1170,7 +1170,8 @@ class KeyboardTestWindow(TestWindow):
         self.pressed: set = set()
         self.header("KEYBOARD TEST", "Press every key once (Space, Enter and Esc too). Green = detected. "
                                      "Then click PASS / FAIL with the touchpad or a mouse.")
-        body = ttk.Frame(self, padding=12)
+        small = parent.low_res < 1
+        body = ttk.Frame(self, padding=4 if small else 12)
         body.pack(fill="both", expand=True)
 
         alpha_rows = [
@@ -1219,7 +1220,7 @@ class KeyboardTestWindow(TestWindow):
         left.pack(side="left", anchor="n")
         grid(left, alpha_rows)
         mid = ttk.Frame(body)
-        mid.pack(side="left", anchor="n", padx=18)
+        mid.pack(side="left", anchor="n", padx=6 if small else 18)
         grid(mid, nav)
         right = ttk.Frame(body)
         right.pack(side="left", anchor="n")
