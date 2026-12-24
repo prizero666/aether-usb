@@ -50,6 +50,15 @@ def demo_report() -> None:
     assert payload["score"] == 100
 
 
+def font_glyphs() -> None:
+    """The USB has only DejaVu: emoji and U+23FB show as an empty box."""
+    for p in sorted((ROOT / "app").glob("*.py")):
+        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            for c in line:
+                if ord(c) > 0xFFFF or 0x2300 <= ord(c) <= 0x23FF:
+                    raise RuntimeError(f"{p.name}:{n} uses U+{ord(c):04X}, not in the USB font")
+
+
 def ram_mounts() -> None:
     import aether_hw as hw
     so = {"form_factor": "SODIMM", "type": "DDR4", "size_gb": 8.0}
@@ -180,6 +189,7 @@ def main() -> int:
     ok &= check("JSON files", json_files)
     ok &= check("autounattend XML", xml_files)
     ok &= check("demo report + QR", demo_report)
+    ok &= check("icons in the USB font", font_glyphs)
     ok &= check("RAM mount", ram_mounts)
     ok &= check("touch detection", touch_detection)
     ok &= check("Vega names", vega_names)
