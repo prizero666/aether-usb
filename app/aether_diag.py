@@ -553,6 +553,30 @@ def compact_qr_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     return js
 
 
+def count_qr_payload(specs: Dict[str, Any], cfg: Dict[str, Any]) -> str:
+    """Stock count (24/12): who the laptop is and what is inside it, nothing else, so the
+    QR stays small and quick to scan. Same field names as the report QR."""
+    d, st = specs.get("device", {}) or {}, specs.get("storage", {}) or {}
+    payload = {
+        "v": 1, "k": "count", "at": now_iso(),
+        "sn": d.get("serial"), "brand": d.get("brand"), "model": d.get("model"),
+        "cpu": (specs.get("cpu", {}) or {}).get("model"),
+        "ram": (specs.get("ram", {}) or {}).get("summary"),
+        "ssd": st.get("summary"), "disk": st.get("hidden_reason") or None,
+        "dlife": st.get("life_percent"), "dhealth": st.get("health"),
+        "nodisk": 1 if "disks" in st and not st.get("disks") else None,
+        "gpu": (specs.get("gpu", {}) or {}).get("summary"),
+        "bat": (specs.get("battery", {}) or {}).get("health_percent"),
+    }
+    js = json.dumps({k: v for k, v in payload.items() if v not in (None, "", {})},
+                    separators=(",", ":"), ensure_ascii=False)
+    base = str(cfg.get("qr_base_url") or "").strip()
+    if not base:
+        return js
+    blob = base64.urlsafe_b64encode(zlib.compress(js.encode("utf-8"), 9)).decode("ascii").rstrip("=")
+    return f"{base}{'&' if '?' in base else '?'}d={blob}"
+
+
 def make_qr_png(report: Dict[str, Any], cfg: Dict[str, Any], path: Path) -> Tuple[Path, str, int]:
     payload = compact_qr_payload(report, cfg)
     ecc = str(cfg.get("qr_ecc", "M")).upper()
@@ -2712,7 +2736,7 @@ class AetherApp(tk.Tk):
         if demo:
             self.after(500, self.start_demo)
         elif cfg.get("auto_start", True):
-            self.after(2500, self.start_workflow)
+            self.after(1200, self.choose_mode)
 
     # ---------------- styling / layout ----------------
 
@@ -2804,6 +2828,8 @@ class AetherApp(tk.Tk):
         tools.pack(fill="x", pady=3)
         ttk.Button(tools, text="Scan only", style="Skip.TButton",
                    command=self.scan_only).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(tools, text="Stock count", style="Skip.TButton",
+                   command=self.start_count).pack(side="left", fill="x", expand=True, padx=2)
         ttk.Button(tools, text="Report folder", style="Skip.TButton",
                    command=self.show_folder).pack(side="left", fill="x", expand=True, padx=(2, 0))
         # Only shown when this laptop lets us restart into the USB menu; a button
@@ -2994,6 +3020,10 @@ class AetherApp(tk.Tk):
                     self._set_step(key, status, text)
                 elif kind == "scan_done":
                     self._after_scan(payload)
+                elif kind == "count_done":
+                    self.running = False
+                    self.start_btn.configure(state="normal")
+                    self._show_count(payload)
                 elif kind == "scan_only_done":
                     self.running = False
                     self.summary_label.configure(text=f"Scan saved: {payload}")
@@ -3696,6 +3726,140 @@ class AetherApp(tk.Tk):
             self._log("Upload OK.", "ok")
         else:
             self._log(f"Upload failed: {(res or {}).get('error', 'check config')}", "bad")
+
+    # ---------------- stock count ----------------
+
+    def _mode_file(self) -> Path:
+        return self.report_dir / "last_mode.txt"
+
+    def choose_mode(self) -> None:
+        """Full test or stock count? Nobody presses anything: the one used last starts."""
+        if self.running or self.closed:
+            return
+        try:
+            last = self._mode_file().read_text(encoding="utf-8").strip()
+        except Exception:
+            last = ""
+        last = "count" if last == "count" else "test"
+        win = tk.Toplevel(self)
+        popup_frame(win)
+        w, h = min(760, self.winfo_screenwidth() - 20), 250
+        win.geometry(f"{w}x{h}+{(self.winfo_screenwidth() - w) // 2}+{max(0, (self.winfo_screenheight() - h) // 2)}")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        ttk.Label(win, text="WHAT DO YOU WANT TO DO?", style="TestTitle.TLabel").pack(pady=(20, 14))
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=24)
+        note = ttk.Label(win, style="Sub.TLabel")
+        left = [10]
+
+        def go(mode: str) -> None:
+            if not win.winfo_exists():
+                return
+            win.destroy()
+            bb("mode", mode=mode, left=left[0])
+            try:
+                self._mode_file().write_text(mode, encoding="utf-8")
+            except Exception:
+                pass
+            (self.start_count if mode == "count" else self.start_workflow)()
+
+        def tick() -> None:
+            if not win.winfo_exists():
+                return
+            if left[0] <= 0:
+                go(last)
+                return
+            note.configure(text=f"{'Stock count' if last == 'count' else 'Full test'} starts in {left[0]} s")
+            left[0] -= 1
+            win.after(1000, tick)
+        for mode, text in (("test", "1   FULL TEST\n(new or returned laptop)"), ("count", "2   STOCK COUNT\n(quick QR, no tests)")):
+            tk.Button(row, text=text, command=lambda m=mode: go(m), font=(FONT, 15, "bold"), height=4, relief="flat",
+                      bg=BRAND if mode == last else BG2, fg=BG if mode == last else TEXT,
+                      activebackground=BRAND, activeforeground=BG).pack(side="left", fill="x", expand=True, padx=6)
+        note.pack(pady=(18, 0))
+        for key, mode in (("1", "test"), ("2", "count"), ("<KP_1>", "test"), ("<KP_2>", "count"), ("<Return>", last)):
+            win.bind(key, lambda e, m=mode: go(m))
+        win.focus_force()
+        tick()
+
+    def start_count(self) -> None:
+        if self.running:
+            return
+        self.running = True
+        self.start_btn.configure(state="disabled")
+        self.summary_label.configure(text="Reading the laptop for the stock count...")
+        self._log("Stock count: reading the laptop...", "accent")
+
+        def worker() -> None:
+            try:
+                self.msg_q.put(("count_done", hw.collect_all(include_smart=True)))
+            except Exception:
+                self.msg_q.put(("scan_error", traceback.format_exc(limit=4)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_count(self, specs: Dict[str, Any]) -> None:
+        d, st = specs.get("device", {}) or {}, specs.get("storage", {}) or {}
+        serial = str(d.get("serial") or "").strip()
+        payload = count_qr_payload(specs, self.cfg)
+        self.device_label.configure(text=f"{d.get('brand')} {d.get('model')} · SN {serial}")
+        bb("count", serial=serial, model=d.get("model"), ram=(specs.get("ram", {}) or {}).get("summary"),
+           storage=st.get("summary"), hidden=st.get("hidden_reason"))
+        try:  # own folder: these are not reports and must not be uploaded as reports
+            out = self.report_dir / "counts"
+            out.mkdir(parents=True, exist_ok=True)
+            name = f"count_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe_name(serial[-8:] or 'NOSN')}.json"
+            (out / name).write_text(json.dumps({"specs": specs, "qr": payload}, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            self._log("The count could not be saved on the USB. The QR still works.", "warn")
+        win = tk.Toplevel(self)
+        popup_frame(win)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        ww, wh = min(1120, sw), min(740, sh)
+        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        ttk.Label(win, text="STOCK COUNT", style="Title.TLabel").pack(anchor="w", padx=24, pady=(14, 0))
+        ttk.Label(win, text="On the phone: scan the sticker first, press the QR button, then scan this code.",
+                  style="Sub.TLabel").pack(anchor="w", padx=24)
+        foot = ttk.Frame(win, padding=(24, 10))
+        foot.pack(side="bottom", fill="x")
+        ttk.Button(foot, text="■ Shut down", style="Fail.TButton",
+                   command=lambda: self.power("poweroff")).pack(side="left", padx=(0, 8))
+        ttk.Button(foot, text="Full test instead", style="Skip.TButton",
+                   command=lambda: (win.destroy(), self.start_workflow())).pack(side="left", padx=8)
+        ttk.Button(foot, text="Close", style="Skip.TButton", command=win.destroy).pack(side="right")
+        body = ttk.Frame(win, padding=(24, 8))
+        body.pack(fill="both", expand=True)
+        try:
+            matrix, _v = aqr.make_qr(payload, ecc="M")
+            room = max(220, min(ww // 2 - 40, wh - 210))
+            qr_file = Path(tempfile.gettempdir()) / "aether_count_qr.png"
+            aqr.save_png(str(qr_file), matrix, scale=max(2, room // (len(matrix) + 8)), border=4)
+            self.count_qr_image = tk.PhotoImage(file=str(qr_file))
+            tk.Label(body, image=self.count_qr_image, bg="white").pack(side="right", padx=(18, 0))
+        except Exception:
+            bb("count_qr_error", error=traceback.format_exc(limit=2))
+            ttk.Label(body, text="The QR could not be drawn. Run the full test.", foreground=RED).pack(side="right")
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both", expand=True)
+        wrap = max(240, ww // 2 - 90)
+        for k, v in (("Device", f"{d.get('brand')} {d.get('model')}"), ("Serial", serial),
+                     ("CPU", (specs.get("cpu", {}) or {}).get("model")), ("RAM", (specs.get("ram", {}) or {}).get("summary")),
+                     ("Storage", st.get("summary") or "No disk found")):
+            ttk.Label(left, text=k, style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
+            ttk.Label(left, text=str(v or "—"), style="SpecValue.TLabel", wraplength=wrap).pack(anchor="w")
+        if st.get("hidden_reason"):
+            ttk.Label(left, text=str(st.get("hidden_reason")), foreground=YELLOW, wraplength=wrap).pack(anchor="w", pady=(8, 0))
+        self.summary_label.configure(text="Stock count: scan the QR with the phone.")
 
     def scan_only(self) -> None:
         if self.running:
