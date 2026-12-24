@@ -975,6 +975,17 @@ def _upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float =
 # base test window
 # ---------------------------------------------------------------------------
 
+def popup_frame(win: tk.Toplevel) -> None:
+    """Small question window: our own heading and border instead of the window
+    manager's title bar (its text is cut on some laptops). Closing is by the
+    buttons, so every window that uses this needs one."""
+    win.configure(bg=BG, highlightthickness=2, highlightbackground=BRAND, highlightcolor=BRAND)
+    try:
+        win.attributes("-type", "splash")
+    except Exception:
+        pass
+
+
 class TestWindow(tk.Toplevel):
     """Modal test window with Pass / Fail / Skip result buttons."""
 
@@ -1031,7 +1042,7 @@ class TestWindow(tk.Toplevel):
         if self.parent.can_redo():
             ttk.Button(f, text="↻ Redo earlier", style="Skip.TButton",
                        command=lambda: self.finish("Redo")).pack(side="left", padx=8)
-        ttk.Button(f, text="⏻ Stop", style="Skip.TButton",
+        ttk.Button(f, text="■ Stop", style="Skip.TButton",
                    command=lambda: self.parent.stop_here(self)).pack(side="left", padx=4)
         return f
 
@@ -1495,7 +1506,7 @@ class AudioTestWindow(TestWindow):
                                activebackground=BG, activeforeground=TEXT,
                                font=(FONT, 12)).pack(anchor="w", pady=2)
         else:
-            self.live_btn = ttk.Button(row, text="🎤 Live mic", style="Action.TButton",
+            self.live_btn = ttk.Button(row, text="● Live mic", style="Action.TButton",
                                        command=self.toggle_live)
             self.live_btn.pack(side="left", padx=4)
             ttk.Button(row, text="● Record 3s", style="Action.TButton",
@@ -1624,7 +1635,7 @@ class AudioTestWindow(TestWindow):
         if self.live_on:
             self.live_on = False
             self._stop_streams()
-            self.live_btn.configure(text="🎤 Live mic")
+            self.live_btn.configure(text="● Live mic")
             self.status.configure(text="Live mic stopped.")
             return
         if not which("arecord"):
@@ -2776,7 +2787,7 @@ class AetherApp(tk.Tk):
         # Field test 9/12: a way out without holding the power button.
         exit_row = ttk.Frame(steps_card, style="Card.TFrame")
         exit_row.pack(fill="x", pady=3)
-        ttk.Button(exit_row, text="⏻ Shut down", style="Fail.TButton",
+        ttk.Button(exit_row, text="■ Shut down", style="Fail.TButton",
                    command=lambda: self.power("poweroff")).pack(side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(exit_row, text="↻ Restart", style="Skip.TButton",
                    command=lambda: self.power("reboot")).pack(side="left", fill="x", expand=True, padx=(2, 0))
@@ -3067,7 +3078,7 @@ class AetherApp(tk.Tk):
         """A question window; returns the key of the pressed button ('' = closed)."""
         win = tk.Toplevel(owner or self)
         win.title(title)
-        win.configure(bg=BG, highlightthickness=2, highlightbackground=BRAND, highlightcolor=BRAND)
+        popup_frame(win)
         win.transient(owner or self)
         win.attributes("-topmost", True)
         answer = {"key": ""}
@@ -3231,7 +3242,7 @@ class AetherApp(tk.Tk):
                  + ("" if opens else f"\nTo open the BIOS: press {key} while it starts."))
         ans = self._ask("STOP HERE?", text, [("", "Cancel", "Skip.TButton"),
                                             ("bios", "Restart → open BIOS" if opens else "Restart", "Action.TButton"),
-                                            ("off", "⏻ Shut down", "Fail.TButton")], owner=owner)
+                                            ("off", "■ Shut down", "Fail.TButton")], owner=owner)
         bb("stop_here", answer=ans, kept=kept)
         if ans == "bios":
             self._go_bios()
@@ -3280,7 +3291,7 @@ class AetherApp(tk.Tk):
         """Small list of the finished tests; returns the chosen one or ''."""
         win = tk.Toplevel(self)
         win.title("Redo a test")
-        win.configure(bg=BG)
+        popup_frame(win)
         win.transient(self)
         win.attributes("-topmost", True)
         chosen = {"key": ""}
@@ -3672,7 +3683,7 @@ class AetherApp(tk.Tk):
     def reboot(self) -> None:
         win = tk.Toplevel(self)
         win.title("Reboot")
-        win.configure(bg=BG)
+        popup_frame(win)
         win.geometry("640x240")
         win.transient(self)
         win.grab_set()
@@ -3715,7 +3726,7 @@ class AetherApp(tk.Tk):
         (sync) first, so nothing is lost the way it can be with the power key."""
         win = tk.Toplevel(self)
         win.title("Shut down" if action == "poweroff" else "Restart")
-        win.configure(bg=BG)
+        popup_frame(win)
         win.geometry("680x230")
         win.transient(self)
         win.attributes("-topmost", True)
