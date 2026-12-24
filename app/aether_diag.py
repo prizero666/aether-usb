@@ -975,6 +975,29 @@ def _upload_report(report: Dict[str, Any], cfg: Dict[str, Any], timeout: float =
 # base test window
 # ---------------------------------------------------------------------------
 
+def free_all_keys() -> None:
+    """Take every shortcut away from the window manager (field 24/12: Print Screen
+    in the keyboard test opened a "scrot" error).  Its shortcuts also hide the key
+    from the keyboard test, so an Alt+F4 or Alt+Tab must do nothing here."""
+    try:
+        src = Path("/etc/xdg/openbox/rc.xml").read_text(encoding="utf-8")
+        out = re.sub(r"<keyboard>.*?</keyboard>", "<keyboard></keyboard>", src, flags=re.S)
+        dst = Path.home() / ".config" / "openbox" / "rc.xml"
+        if "<keyboard></keyboard>" not in out:
+            return
+        if not dst.is_file() or dst.read_text(encoding="utf-8") != out:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(out, encoding="utf-8")
+        subprocess.run(["openbox", "--reconfigure"], capture_output=True, timeout=5)
+    except Exception:
+        bb("openbox_config_error", error=traceback.format_exc(limit=2))
+
+
+def fit_scale(sw: int, sh: int) -> float:
+    """1.0 on a normal screen, less when the laptop runs in a low resolution."""
+    return max(0.5, min(1.0, sw / 1340, sh / 720)) if sw < 1280 or sh < 720 else 1.0
+
+
 def popup_frame(win: tk.Toplevel) -> None:
     """Small question window: our own heading and border instead of the window
     manager's title bar (its text is cut on some laptops). Closing is by the
@@ -995,8 +1018,11 @@ class TestWindow(tk.Toplevel):
         self.result = "Skipped"
         self.title(title)
         self.configure(bg=BG)
-        self.geometry(size)
-        self.minsize(700, 480)
+        w, h = (int(v) for v in size.split("x"))
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(w, sw), min(h, sh - 24)  # the title bar needs room too
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(700, w), min(480, h))
         self.transient(parent)
         self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", lambda: self.finish("Skipped"))
@@ -2627,6 +2653,9 @@ class AetherApp(tk.Tk):
         self.title(f"{APP_NAME} {APP_VERSION}")
         self.configure(bg=BG)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.low_res = fit_scale(sw, sh)
+        if self.low_res < 1:  # every font is in points, so this shrinks all windows
+            self.tk.call("tk", "scaling", float(self.tk.call("tk", "scaling")) * self.low_res)
         self.geometry(f"{min(1280, sw)}x{min(800, sh)}+0+0")
         if cfg.get("fullscreen", True):
             try:
@@ -2648,6 +2677,7 @@ class AetherApp(tk.Tk):
            screen=f"{sw}x{sh}", root=is_root(), uptime_s=uptime, technician=cfg.get("technician", ""),
            upload=bool(cfg.get("upload_enabled")), token_set=bool(str(cfg.get("api_token") or "").strip()),
            cmdline=Path("/proc/cmdline").read_text().strip() if Path("/proc/cmdline").exists() else "")
+        free_all_keys()
         wifi_autoconnect(cfg)
         self.start_clock_and_resend()
         self.start_update_check()
@@ -2674,6 +2704,9 @@ class AetherApp(tk.Tk):
         self._log(f"Report directory: {self.report_dir}")
         self._log(f"Config: {cfg.get('_config_path', 'built-in defaults')}")
         self._log(f"Root: {is_root()} · Linux: {is_linux()} · Demo: {demo}")
+        if self.low_res < 1:
+            self._log(f"Low screen resolution ({sw}x{sh}): this USB has no graphics driver for this laptop. "
+                      "Other tests may fail for the same reason: check a failed one in Windows.", "warn")
         self.after(300, self._tick)
         if demo:
             self.after(500, self.start_demo)
