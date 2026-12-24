@@ -59,6 +59,26 @@ def font_glyphs() -> None:
                     raise RuntimeError(f"{p.name}:{n} uses U+{ord(c):04X}, not in the USB font")
 
 
+def lost_usb() -> None:
+    import builtins
+    import errno
+    import tempfile
+    import aether_progress as prog
+    real = builtins.open
+    with tempfile.TemporaryDirectory() as d:
+        assert not prog.usb_lost(Path(d))
+        assert not prog.usb_lost(Path(d) / "missing")
+        for code, want in ((errno.EIO, True), (errno.ENOSPC, False)):
+            def broken(*a, _c=code, **k):
+                raise OSError(_c, "test")
+            builtins.open = broken
+            try:
+                got = prog.usb_lost(Path(d))
+            finally:
+                builtins.open = real
+            assert got is want, code
+
+
 def ram_mounts() -> None:
     import aether_hw as hw
     so = {"form_factor": "SODIMM", "type": "DDR4", "size_gb": 8.0}
@@ -190,6 +210,7 @@ def main() -> int:
     ok &= check("autounattend XML", xml_files)
     ok &= check("demo report + QR", demo_report)
     ok &= check("icons in the USB font", font_glyphs)
+    ok &= check("lost USB", lost_usb)
     ok &= check("RAM mount", ram_mounts)
     ok &= check("touch detection", touch_detection)
     ok &= check("Vega names", vega_names)

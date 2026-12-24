@@ -6,6 +6,7 @@ so after the restart only the missing tests are left to do.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -31,6 +32,25 @@ def _parts(specs: Dict[str, Any]) -> Dict[str, List[str]]:
     bats = (specs.get("battery") or {}).get("batteries") or []
     return {"Storage": sorted(f"{d.get('serial')}|{d.get('model')}|{d.get('size')}" for d in disks),
             "Battery": sorted(f"{b.get('serial')}|{b.get('design_wh')}" for b in bats)}
+
+
+LOST = {errno.EIO, errno.ENODEV, errno.ENXIO, errno.ESHUTDOWN, errno.EROFS, errno.ENOTCONN, errno.ESTALE}
+
+
+def usb_lost(folder: Path) -> bool:
+    """True when the USB stopped answering (pulled out, loose, or a bad port).
+
+    A real write is needed: after a disconnect Linux still lists cached files.
+    A full USB or any other problem is not a lost USB."""
+    probe = Path(folder) / ".alive"
+    try:
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write(datetime.now().isoformat())
+            fh.flush()
+            os.fsync(fh.fileno())
+        return False
+    except OSError as e:
+        return e.errno in LOST
 
 
 def save(folder: Path, specs: Dict[str, Any], results: Dict[str, str], notes: Dict[str, str],

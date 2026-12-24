@@ -3074,6 +3074,29 @@ class AetherApp(tk.Tk):
             bb("before_tests_error", error=traceback.format_exc(limit=3))
         self._next_test()
 
+    def _usb_stop(self) -> bool:
+        """The USB stopped answering: stop here.  The whole system runs from it, so
+        every later test would fail on a good laptop and no report could be saved
+        (field 24/12: 830 G7, 7 false failures and no QR)."""
+        if not aprog.usb_lost(self.report_dir):
+            return False
+        menu = self._bios_keys()[1]
+        bb("usb_lost", step=self.current_step)
+        self._log("The USB stopped answering. The test is stopped: its results would be wrong.", "bad")
+        self.running = False
+        self.start_btn.configure(state="normal")
+        self.summary_label.configure(text="USB disconnected. Restart the laptop.")
+        ans = self._ask("USB DISCONNECTED", (
+            "The laptop lost the USB, so the next tests would fail even if the laptop is good.\n\n"
+            "1. Put the USB firmly in another port, without a hub.\n"
+            f"2. Restart, press {menu} and choose the USB.\n"
+            "3. Choose Continue: the tests saved before this stay done.\n\n"
+            "If Restart does nothing, hold the power button for 10 seconds."), [
+                ("go", "Restart", "Action.TButton"), ("", "Close", "Skip.TButton")])
+        if ans == "go" and not self._restart(False):
+            self.summary_label.configure(text="Hold the power button for 10 seconds, then start from the USB again.")
+        return True
+
     def _ask(self, title: str, text: str, buttons: List[Tuple[str, str, str]], owner: Any = None) -> str:
         """A question window; returns the key of the pressed button ('' = closed)."""
         win = tk.Toplevel(owner or self)
@@ -3265,12 +3288,18 @@ class AetherApp(tk.Tk):
         if self.current_step >= len(STEP_ORDER):
             self._finish()
             return
+        if self._usb_stop():
+            return
         key, label, _required = STEP_ORDER[self.current_step]
         self.summary_label.configure(text=f"Test {self.current_step + 1}/{len(STEP_ORDER)}: {label}")
         while not self._run_test(key):
+            if not self.running:
+                return
             again = self._pick_test()
             if again:
                 self._run_test(again)
+                if not self.running:
+                    return
         self.after(150, self._next_test)
 
     def can_redo(self) -> bool:
@@ -3336,6 +3365,9 @@ class AetherApp(tk.Tk):
         self.start_btn.configure(state="disabled")
         self._report_buttons(False)
         self._run_test(key)
+        if not self.running:  # the USB dropped: the report made before stays as it was
+            self._report_buttons(True)
+            return
         self.revision += 1
         self._finish()
 
@@ -3420,6 +3452,9 @@ class AetherApp(tk.Tk):
             self._log(f"{label}: {self.exterior} {self.exterior_note}".rstrip(), "ok")
             self._save_progress()
             return True
+        if result in ("Failed", "Error") and self._usb_stop():
+            self._set_step(key, "waiting", "waiting")
+            return False
         self.results[key] = result
         bb("test_result", test=key, result=result, seconds=seconds)
         partial = str(self.test_notes.get(key, "")).startswith("Some parts")
@@ -3454,6 +3489,11 @@ class AetherApp(tk.Tk):
             bb("report_built", score=self.report.get("score"), grade=self.report.get("grade"), verdict=self.report.get("verdict"))
             self.report["blackbox"] = list(BLACKBOX["tail"])[-80:]
             snapshot = None
+            if aprog.usb_lost(self.report_dir):
+                # Last chance: the QR on the screen is enough for the system.
+                self.report_dir = Path(tempfile.mkdtemp(prefix="aether_"))
+                bb("report_in_memory", folder=str(self.report_dir))
+                self._log("The USB stopped answering: the report is only on this screen. Scan the QR now.", "bad")
             # Pick the newest webcam snapshot, if any.
             snaps = sorted(
                 list(self.report_dir.glob("webcam_*.jpg")) + list(self.report_dir.glob("webcam_*.png")),
